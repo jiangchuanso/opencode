@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       release_gate:
-        description: Run the browser suites on Linux only
+        description: Run the unit tests and browser suites on Linux only
         type: boolean
         default: false
 

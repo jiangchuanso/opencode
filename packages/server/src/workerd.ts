@@ -7,6 +7,7 @@ import { ConfigPluginSource } from "@opencode/core/config/plugin/source"
 import { Database } from "@opencode/core/database/database"
 import { sqliteLayer } from "@opencode/core/database/sqlite.workerd"
 import type { DurableObjectStorage } from "@opencode/core/database/sqlite.workerd"
+import { EnvironmentHost } from "@opencode/core/environment/host"
 import { EnvironmentUnavailable } from "@opencode/core/environment/unavailable"
 import { WorkspaceConnector } from "@opencode/core/environment/workspace-connector"
 import { Image } from "@opencode/core/image"
@@ -18,6 +19,7 @@ import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Npm } from "@opencode/util/npm"
 import { ServerFetch } from "./fetch"
+import { MachinesFlag } from "./handlers/machine"
 import type { ServerOptions } from "./options"
 import { withoutParentSpan } from "./request-tracing"
 import { createRoutes } from "./routes"
@@ -173,15 +175,21 @@ export function replacements(options: Options): LayerNode.Replacements {
   return [
     Database.node.replace(Database.configuredClient(sqliteLayer({ storage: options.storage }))),
     Identity.node.replace(Identity.kvNode),
+    // Evaluate `experimental.machines` directly from inline config + overrides so waking a DO with hibernated
+    // sockets never boots the config Location or arms `LocationActivity`'s idle-sweep timer.
+    MachinesFlag.node.replace(MachinesFlag.inline(options.config?.content)),
     Workspace.node.replace(
       Workspace.configured({
         keepWarm: 0,
         pollInterval: null,
         onIdleScheduled: (atMs) => Effect.tryPromise(() => options.storage.setAlarm(atMs)),
+        onIdleCleared: () =>
+          options.storage.deleteAlarm ? Effect.tryPromise(() => options.storage.deleteAlarm!()) : Effect.void,
       }),
     ),
     // Kept here so ServerWorkerd.replacements stays self-contained when composed outside routes.ts.
     WorkspaceConnector.node.replace(Workspace.connectorNode),
+    EnvironmentHost.node.replace(EnvironmentHost.unavailableLayer),
     CrossSpawnSpawner.node.replace(EnvironmentUnavailable.layer),
     Pty.node.replace(Pty.unsupportedLayer),
     Npm.node.replace(Npm.unsupportedLayer),

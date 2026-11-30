@@ -1,5 +1,6 @@
 export * as Machines from "./machines.js"
 
+import { Info, type InviteReach, Status } from "@opencode/schema/machine"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { createHash, randomBytes } from "node:crypto"
 import { eq } from "drizzle-orm"
@@ -23,16 +24,7 @@ export const Name = Schema.String.check(
   Schema.makeFilter((name) => name !== Environment.localID, { expected: "a name other than local" }),
 )
 
-export class Info extends Schema.Class<Info>("Machines.Info")({
-  id: Environment.ID,
-  online: Schema.Boolean,
-  /** Whether the machine has joined with its key. Until then it is known by name only. */
-  paired: Schema.Boolean,
-  /** Last reported by the worker's hello, while it is online. */
-  os: Schema.optionalKey(Schema.String),
-  arch: Schema.optionalKey(Schema.String),
-  connection: Schema.optionalKey(Machine.ConnectionInfo),
-}) {}
+export { Info, Status }
 
 export class NotFound extends Schema.TaggedError<NotFound>()("Machines.NotFound", {
   machine: Environment.ID,
@@ -80,7 +72,7 @@ export class UnknownKey extends Schema.TaggedError<UnknownKey>()("Machines.Unkno
 }
 
 export interface InviteOptions {
-  readonly reach: ReadonlyArray<Join.Reach>
+  readonly reach: ReadonlyArray<InviteReach>
   /** Pairs the machine again, replacing the key its current worker holds. */
   readonly replace?: boolean
 }
@@ -117,6 +109,10 @@ export interface Interface {
    * proved, never one the worker named.
    */
   readonly connect: (id: Environment.ID, connection: Machine.Connection) => Effect.Effect<void, NotFound>
+  /** Records why the machine's worker was refused, until it next connects. */
+  readonly refuse: (id: Environment.ID, reason: Machine.Refusal) => Effect.Effect<void>
+  /** Succeeds while the machine's worker is connected, otherwise fails with `NotSent` saying why it is not. */
+  readonly ready: (id: Environment.ID) => Effect.Effect<void, NotFound | Machine.NotSent>
   /** Prints one join string for this machine, good once and for five minutes. A second invite replaces the first. */
   readonly invite: (
     id: Environment.ID,
@@ -193,6 +189,15 @@ const layer = Layer.effect(
       string,
       { readonly from: Machine.Interface; readonly to: Machine.Interface; readonly token: string }
     >()
+
+    const status = (id: Environment.ID, current: Machine.Status): Status => {
+      if (current._tag === "Connected") {
+        const online = { type: "online", os: current.hello.os, arch: current.hello.arch } as const
+        return current.connection ? { ...online, connection: current.connection } : online
+      }
+      if (current._tag === "Refused") return { type: "incompatible", reason: current.reason }
+      return keys.has(id) ? { type: "offline" } : { type: "unpaired" }
+    }
 
     const revoke = (machine: Machine.Interface, grant: string) =>
       machine.peer({ type: "peer-revoke", token: grant }).pipe(Effect.ignore)
@@ -316,20 +321,7 @@ const layer = Layer.effect(
       list: Effect.fn("Machines.list")(function* () {
         return [...instances]
           .sort(([left], [right]) => left.localeCompare(right))
-          .map(([id, machine]) => {
-            const hello = machine.hello()
-            const connection = machine.describe()
-            return hello
-              ? new Info({
-                  id,
-                  online: true,
-                  paired: keys.has(id),
-                  os: hello.os,
-                  arch: hello.arch,
-                  ...(connection ? { connection } : {}),
-                })
-              : new Info({ id, online: false, paired: keys.has(id) })
-          })
+          .map(([id, machine]) => ({ id, status: status(id, machine.status()) }))
       }),
       get: Effect.fn("Machines.get")(function* (id) {
         const machine = instances.get(id)
@@ -339,14 +331,20 @@ const layer = Layer.effect(
       home: Effect.fn("Machines.home")(function* (id) {
         const machine = instances.get(id)
         if (!machine) return yield* new NotFound({ machine: id })
-        const hello = machine.hello()
-        if (!hello) return yield* new Machine.NotSent({ machine: id })
-        return hello.home
+        return (yield* machine.connected).home
       }),
       connect: Effect.fn("Machines.connect")(function* (id, connection) {
         const machine = instances.get(id)
         if (!machine) return yield* new NotFound({ machine: id })
         yield* machine.connect(connection)
+      }),
+      refuse: Effect.fn("Machines.refuse")(function* (id, reason) {
+        instances.get(id)?.refuse(reason)
+      }),
+      ready: Effect.fn("Machines.ready")(function* (id) {
+        const machine = instances.get(id)
+        if (!machine) return yield* new NotFound({ machine: id })
+        yield* machine.connected
       }),
       invite: Effect.fn("Machines.invite")(function* (id, options) {
         // The yields come first, so only the checks and the `set` below hold the name's invitation lock.

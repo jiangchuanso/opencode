@@ -5,10 +5,11 @@ import type { Mcp } from "@opencode/schema/mcp"
 import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { httpFetch } from "@opencode/util/effect/app-node-platform"
-import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Schema, Scope, Semaphore } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Latch, Layer, Schema, Scope, Semaphore, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
+import { EnvironmentHost } from "../environment/host.js"
 import { Environment } from "../environment/index.js"
 import { SharedCache } from "../shared-cache.js"
 import { canonicalJson } from "../util/canonical-json.js"
@@ -151,8 +152,11 @@ type Mode =
   | {
       readonly _tag: "Shared"
       readonly claim: Scope.Closeable
+      readonly released: Latch.Latch
       readonly holder: Holder
       readonly connection: McpConnection.Connection
+      readonly raw: McpClient.Connection | undefined
+      readonly client: McpClient.Connection | undefined
     }
   | { readonly _tag: "Private"; readonly connection: McpConnection.Connection }
 
@@ -161,7 +165,9 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const scope = yield* Effect.scope
     const run = yield* FiberSet.makeRuntime<never, void, never>()
-    const host = Environment.local(yield* ChildProcessSpawner)
+    const hostCapability = yield* EnvironmentHost.Service
+    const spawner = yield* ChildProcessSpawner
+    const host = hostCapability.available ? Environment.local(spawner) : Environment.bare(spawner)
     const fetch = yield* FetchHttpClient.Fetch
     const slots = new Map<string, Slot>()
     const endpointLoads = KeyedMutex.makeUnsafe<string>()
@@ -286,10 +292,13 @@ export const layer = Layer.effect(
 
     const acquire = Effect.fnUntraced(function* (key: string, spec: McpConnection.Spec, holder: Holder) {
       if (unpoolable.has(key)) return "private" as const
-      const slot = slots.get(key) ?? open(key, spec)
-      yield* Effect.acquireRelease(
-        Effect.sync(() => slot.holders.add(holder)),
-        () => release(key, slot, holder),
+      const slot = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const slot = slots.get(key) ?? open(key, spec)
+          slot.holders.add(holder)
+          return slot
+        }),
+        (slot) => release(key, slot, holder),
       )
       // Started once a holder is registered: the attempt reads its OAuth provider from the holders.
       slot.start ??= run(connect(key, slot))
@@ -320,11 +329,31 @@ export const layer = Layer.effect(
         return Scope.close(claim, Exit.void)
       })
 
+      // Requests through a shared connection bring this Location's elicitation handler along, and any
+      // event stream opened on it stops as soon as this Location releases its claim.
+      const bind = (client: McpClient.Connection, released: Latch.Latch): McpClient.Connection => ({
+        ...client,
+        callTool: (request) => client.callTool({ elicitation: elicit, ...request }),
+        prompt: (request) => client.prompt({ elicitation: elicit, ...request }),
+        readResource: (request) => client.readResource({ elicitation: elicit, ...request }),
+        events: client.events
+          ? {
+              ...client.events,
+              stream: (request) => client.events!.stream(request).pipe(Stream.interruptWhen(released.await)),
+            }
+          : undefined,
+      })
+
+      const unwrap = (client: McpClient.Connection) =>
+        mode._tag === "Shared" && client === mode.client && mode.raw ? mode.raw : client
+
       // Resolves false when the key can't be shared, leaving the start to the Location's own connection.
       const join = (selected: Selection) =>
         Effect.gen(function* () {
           yield* input.events.connecting
           const claim = yield* Scope.fork(input.scope)
+          const released = Latch.makeUnsafe()
+          yield* Scope.addFinalizer(claim, released.open)
           const holder: Holder = {
             authProvider: selected.authProvider,
             elicitation: elicit,
@@ -345,21 +374,23 @@ export const layer = Layer.effect(
             yield* input.events.failed(outcome, false)
             return true
           }
-          mode = { _tag: "Shared", claim, holder, connection: outcome }
+          const raw = outcome.client
+          mode = {
+            _tag: "Shared",
+            claim,
+            released,
+            holder,
+            connection: outcome,
+            raw,
+            client: raw ? bind(raw, released) : undefined,
+          }
           yield* input.events.connected
           return true
         }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) && !exit.value ? Effect.void : input.events.settled)))
 
-      // Requests through a shared connection bring this Location's elicitation handler along.
-      const bind = (client: McpClient.Connection): McpClient.Connection => ({
-        ...client,
-        callTool: (request) => client.callTool({ elicitation: elicit, ...request }),
-        prompt: (request) => client.prompt({ elicitation: elicit, ...request }),
-        readResource: (request) => client.readResource({ elicitation: elicit, ...request }),
-      })
-
       return {
         get client() {
+          if (mode._tag === "Shared") return mode.connection.client === mode.raw ? mode.client : undefined
           return live()?.client
         },
         get tools() {
@@ -411,11 +442,14 @@ export const layer = Layer.effect(
           for (const kind of McpConnection.KINDS) yield* input.events.changed(kind)
         }),
         recovering: (client, request) => {
-          if (mode._tag === "Shared") return mode.connection.recovering(client, (client) => request(bind(client)))
+          if (mode._tag === "Shared") {
+            const released = mode.released
+            return mode.connection.recovering(unwrap(client), (client) => request(bind(client, released)))
+          }
           if (mode._tag === "Private") return mode.connection.recovering(client, request)
           return request(client)
         },
-        catalog: (client) => live()?.catalog(client) ?? McpConnection.readCatalog(client),
+        catalog: (client) => live()?.catalog(unwrap(client)) ?? McpConnection.readCatalog(client),
       }
     }
 
@@ -423,4 +457,8 @@ export const layer = Layer.effect(
   }),
 )
 
-export const node = makeGlobalNode({ service: Service, layer, deps: [CrossSpawnSpawner.node, httpFetch] })
+export const node = makeGlobalNode({
+  service: Service,
+  layer,
+  deps: [EnvironmentHost.node, CrossSpawnSpawner.node, httpFetch],
+})
