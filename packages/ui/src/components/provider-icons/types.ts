@@ -159,6 +159,7 @@ export const iconNames = [
   "groq",
   "greenpt",
   "google",
+  "google-ai-plan",
   "google-vertex",
   "google-vertex-anthropic",
   "gmicloud",
