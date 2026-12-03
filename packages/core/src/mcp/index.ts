@@ -241,6 +241,9 @@ const status = (entry: ServerEntry): Status => {
   }
 }
 
+const needsAuth = (entry: ServerEntry) =>
+  entry.phase._tag === "Failed" && entry.phase.failure.status === "needs_auth"
+
 // What a server reports while it has no live connection.
 const offline = (phase: Phase): Offline => {
   switch (phase._tag) {
@@ -568,20 +571,24 @@ export const layer = (options?: Options) =>
               followEvents(
                 name,
                 input,
-                Effect.suspend(() => {
+                Effect.gen(function* () {
                   const entry = entries.get(name)
                   if (!entry || disabled(entry.phase))
-                    return Effect.fail(
-                      new EventsUnavailableError({ server: name, message: "The MCP server was removed or disabled." }),
-                    )
+                    return yield* new EventsUnavailableError({
+                      server: name,
+                      message: "The MCP server was removed or disabled.",
+                    })
+                  // Nothing else revives a dropped server unless a tool is called, so each open takes a due retry.
+                  if (entry.retry) yield* transition(revive(entry).pipe(locks.withLock(name)))
                   const client = entry.connection.client
-                  if (!client) return Effect.fail(new Error(`MCP server ${name} is not connected`))
+                  if (!client) return yield* Effect.fail(new Error(`MCP server ${name} is not connected`))
                   const events = client.events
                   if (!events)
-                    return Effect.fail(
-                      new EventsUnavailableError({ server: name, message: "The MCP server offers no events." }),
-                    )
-                  return Effect.succeed(events)
+                    return yield* new EventsUnavailableError({
+                      server: name,
+                      message: "The MCP server offers no events.",
+                    })
+                  return events
                 }),
               ),
             ),
@@ -704,6 +711,7 @@ export const layer = (options?: Options) =>
         const entry = yield* requireServer(name)
         yield* entry.startup.await
         if (entry.retry) yield* transition(revive(entry).pipe(locks.withLock(name)))
+        else if (needsAuth(entry)) yield* transition(reauthenticate(name, entry).pipe(locks.withLock(name)))
         return { entry, client: entry.connection.client }
       })
 
@@ -742,6 +750,15 @@ export const layer = (options?: Options) =>
         yield* entry.connection.start
       })
 
+      // Credential events reach only this process, so a server waiting for sign-in also checks for an account another
+      // process selected. Runs under the server lock.
+      const reauthenticate = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        if (entries.get(name) !== entry || !needsAuth(entry)) return
+        const previous = entry.credentialID
+        if ((yield* selectCredential(entry))?.id === previous) return
+        yield* switchCredential(name, entry)
+      })
+
       const savedKeys = Effect.fnUntraced(function* (entry: ServerEntry, credentialID?: string) {
         const cwd = yield* Effect.promise(async () => {
           if (entry.config.type !== "local") return undefined
@@ -749,25 +766,12 @@ export const layer = (options?: Options) =>
           return McpStdio.resolveCwd(location.directory, entry.config.cwd)
         })
         const key = (cwd?: string) =>
-          McpResilience.SAVED_PREFIX +
-          Hash.sha256(
-            JSON.stringify([
-              location.workspaceID,
-              entry.config.type === "remote"
-                ? McpPool.catalogKey({
-                    config: entry.config,
-                    credential: credentialID,
-                    clientInfo: options?.clientInfo,
-                    skills,
-                  })
-                : McpPool.catalogKey({
-                    config: entry.config,
-                    cwd,
-                    clientInfo: options?.clientInfo,
-                    skills,
-                  }),
-            ]),
-          )
+          McpResilience.savedKey({
+            workspaceID: location.workspaceID,
+            config: entry.config,
+            credential: credentialID,
+            cwd,
+          })
         return entry.config.type === "local" ? [key(cwd), key()] : [key()]
       })
 
@@ -790,9 +794,7 @@ export const layer = (options?: Options) =>
         const value = McpResilience.encodeSaved({
           updated: yield* Clock.currentTimeMillis,
           tools,
-          instructions: entry.connection.skills?.some((skill) => skill.resources !== "dynamic")
-            ? undefined
-            : entry.connection.client?.instructions,
+          instructions: entry.connection.client?.instructions,
         })
         const keys = yield* savedKeys(entry, entry.credentialID)
         // Connection callbacks are ordered. Awaiting both writes keeps a later skills/tools change from overtaking them.
@@ -817,16 +819,22 @@ export const layer = (options?: Options) =>
         const instructions = snapshot
           ? snapshot.instructions
           : (entry.connection.client?.instructions ?? entry.retained?.instructions)
-        const skills = snapshot ? snapshot.skills : entry.connection.skills
-        entry.retained = tools
-          ? { tools, instructions: skills?.some((skill) => skill.resources !== "dynamic") ? undefined : instructions }
-          : undefined
+        entry.retained = tools ? { tools, instructions } : undefined
       })
 
       const restart = Effect.fnUntraced(function* (entry: ServerEntry) {
         yield* retain(entry)
         entry.retry = undefined
         yield* entry.connection.stop
+        yield* entry.connection.start
+      })
+
+      // Runs under the server lock. Another account's tools never carry over, even when the new start ends in
+      // needs_auth; only a listing saved for the new credential stands in until it connects.
+      const switchCredential = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        yield* entry.connection.stop
+        yield* dropRetained(name, entry)
+        yield* load(name, entry)
         yield* entry.connection.start
       })
 
@@ -1000,7 +1008,7 @@ export const layer = (options?: Options) =>
             }),
             changed: (kind) =>
               Effect.gen(function* () {
-                if (kind === "tools" || kind === "skills") yield* save(entry)
+                if (kind === "tools") yield* save(entry)
                 yield* bus.publish(changes[kind], { server: name })
               }),
           },
@@ -1285,7 +1293,7 @@ export const layer = (options?: Options) =>
             const entry = entries.get(name)
             if (!entry || entry.integrationID !== integrationID) return
             if (disabled(entry.phase)) return
-            yield* restart(entry)
+            yield* switchCredential(name, entry)
           }).pipe(locks.withLock(name))
         })
       fork(
@@ -1434,8 +1442,7 @@ export const layer = (options?: Options) =>
           return Array.from(entries)
             .flatMap(([server, entry]) => {
               const instructions = entry.connection.client?.instructions ?? entry.retained?.instructions
-              // A server that offers skills says what it needs to in them. Dynamic skills aren't registered.
-              if (!instructions || entry.connection.skills?.some((skill) => skill.resources !== "dynamic")) return []
+              if (!instructions) return []
               return replaced.has(server) ? [] : [{ server, instructions }]
             })
             .concat(clients)
