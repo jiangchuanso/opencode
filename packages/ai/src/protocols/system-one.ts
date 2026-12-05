@@ -226,7 +226,7 @@ const audioFormats: Readonly<Record<string, string>> = {
 export const toResponse = (
   data: Response,
   request: DecisionRequest,
-  providerMetadataKey: string,
+  metadataKey: string,
   invalid: (message: string) => AIError,
 ) => {
   const names = request.questions.map((question) => question.name)
@@ -242,15 +242,15 @@ export const toResponse = (
               inputTokens: data.usage.input_tokens,
               outputTokens: data.usage.output_tokens,
               totalTokens: ProviderShared.totalTokens(data.usage.input_tokens, data.usage.output_tokens, undefined),
-              cost: data.usage.cost,
+              cost: data.usage.cost === undefined ? undefined : ProviderShared.charged(data.usage.cost),
             }),
-      providerMetadata: {
-        [providerMetadataKey]: {
+      native: {
+        [metadataKey]: {
           model: data.model,
           ...(data.usage === undefined ? {} : { usage: data.usage }),
           ...(data.id === undefined ? {} : { responseId: data.id }),
           ...(data.provider === undefined ? {} : { provider: data.provider }),
-          ...data.provider_metadata?.[providerMetadataKey],
+          ...data.provider_metadata?.[metadataKey],
         },
       },
     }),
@@ -307,9 +307,7 @@ export const protocol = DecisionRoute.protocol({
   response: {
     decode: (response, context) =>
       decodeDocument(response).pipe(
-        Effect.flatMap((output) =>
-          toResponse(output.value, context.request, context.providerMetadataKey, output.invalid),
-        ),
+        Effect.flatMap((output) => toResponse(output.value, context.request, context.metadataKey, output.invalid)),
       ),
   },
 })
