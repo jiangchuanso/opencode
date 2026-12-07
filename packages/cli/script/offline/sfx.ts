@@ -70,6 +70,5 @@ if (extracted !== 0) fail(`tar exited with ${extracted}; nothing was installed`)
 
 console.log("opencode offline bundle: installed")
 console.log("")
-console.log("Set OPENCODE_OFFLINE=1 before starting opencode so every best-effort")
-console.log("remote call (catalog, update check, LSP and package downloads) is skipped.")
+console.log("Runtime dependencies (catalog, LSP servers, package tools) are staged in <cache>/opencode.")
 console.log("Override the destination with --target <dir> if the cache lives elsewhere.")

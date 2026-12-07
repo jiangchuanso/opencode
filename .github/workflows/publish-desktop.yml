@@ -317,10 +317,10 @@ jobs:
           gh release upload "$TAG" "${files[@]}" --clobber
 
   # Air-gapped payload for the desktop channel: mirrors the runtime cache layout,
-  # so the target host only extracts it into <cache>/opencode and runs opencode
-  # with OPENCODE_OFFLINE=1. Built per target on a matching runner because the
-  # npm and toolchain components use host specific .bin shims (`--allow-cross`
-  # would silently drop all fifteen of them).
+  # so the target host only needs to extract it into <cache>/opencode. Built per
+  # target on a matching runner because the npm and toolchain components use
+  # host specific .bin shims (`--allow-cross` would silently drop all fifteen
+  # of them).
   offline:
     needs: release
     strategy:

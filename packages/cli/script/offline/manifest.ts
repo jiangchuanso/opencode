@@ -167,7 +167,7 @@ const RIPGREP_PLATFORM = {
 
 const ripgrep: Component = {
   id: "ripgrep",
-  description: "ripgrep binary used by the grep/glob tools (not covered by OPENCODE_OFFLINE)",
+  description: "ripgrep binary used by the grep/glob tools (bundled, no download needed)",
   run: async (ctx) => {
     const key = `${ctx.target.arch}-${ctx.target.platform}` as keyof typeof RIPGREP_PLATFORM
     const platform = RIPGREP_PLATFORM[key]

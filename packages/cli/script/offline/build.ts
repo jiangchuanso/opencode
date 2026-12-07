@@ -288,7 +288,7 @@ const lines = [
   `path-only servers (install the language toolchain yourself, opencode never downloads them):`,
   `  ${PATH_ONLY_SERVERS.join(", ")}`,
   "",
-  "verify on the target host: OPENCODE_OFFLINE=1 with lsp enabled; the runtime logs",
+  "verify on the target host with lsp enabled; the runtime logs",
   "'enabled LSP servers' and any server it could not start is marked broken in-session.",
   "",
 ].join("\n")
