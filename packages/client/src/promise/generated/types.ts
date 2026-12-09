@@ -333,6 +333,17 @@ export type McpResourceTemplate = {
   mimeType?: string
 }
 
+export type McpResourceContentPart =
+  | { type: "text"; uri: string; text: string; mimeType?: string; _meta?: { [x: string]: JsonValue } }
+  | { type: "blob"; uri: string; blob: string; mimeType?: string; _meta?: { [x: string]: JsonValue } }
+
+export type McpAppCallResult = {
+  isError: boolean
+  content: Array<{ [x: string]: JsonValue }>
+  structuredContent?: JsonValue
+  _meta?: { [x: string]: JsonValue }
+}
+
 export type PtyTicketConnectToken = { ticket: string; expires_in: number }
 
 export type CredentialKey = { type: "key"; key: string; metadata?: { [x: string]: JsonValue } }
@@ -488,6 +499,8 @@ export type ConfigWorktree = { directory: string }
 export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
+
+export type ConfigIdentityToken = "access" | "id"
 
 export type ConfigShellOption = { path: string; name: string; acceptable: boolean }
 
@@ -988,6 +1001,7 @@ export type ConnectionCredentialInfo = {
   label: string
   method: "key" | "oauth" | "external"
   status?: ConnectionStatus
+  experimental?: { identity?: string }
 }
 
 export type ConnectionEnvInfo = { type: "env"; name: string; status?: ConnectionStatus }
@@ -1011,6 +1025,8 @@ export type McpServer = {
 }
 
 export type McpResourceCatalog = { resources: Array<McpResource>; templates: Array<McpResourceTemplate> }
+
+export type McpResourceContent = { server: string; uri: string; contents: Array<McpResourceContentPart> }
 
 export type Project = {
   id: ProjectID
@@ -2725,6 +2741,7 @@ export type ProviderInfo = {
   settings?: ProviderSettings
   headers?: { [x: string]: string }
   body?: { [x: string]: any }
+  experimental?: { identity?: string }
 }
 
 export type ModelInfo = {
@@ -2905,6 +2922,7 @@ export type ConfigEntry =
                         auth_server_metadata_url?: string
                       }
                     | false
+                  identity?: string
                   disabled?: boolean
                   codemode?: boolean
                   timeout?: { startup?: number; catalog?: number; execution?: number }
@@ -2951,6 +2969,7 @@ export type ConfigEntry =
             settings?: ConfigProviderSettings
             headers?: { [x: string]: string }
             body?: { [x: string]: JsonValue }
+            identity?: string
             models?: {
               [x: string]: {
                 modelID?: string
@@ -2989,6 +3008,21 @@ export type ConfigEntry =
             }
           }
         }
+        identities?: {
+          [x: string]:
+            | {
+                type: "oidc"
+                name: string
+                issuer: string
+                client_id: string
+                client_secret?: string
+                scope?: string
+                token?: ConfigIdentityToken
+                callback_port?: number
+                redirect_uri?: string
+              }
+            | { type: "command"; name: string; command: Array<string> }
+        }
         experimental?: {
           portable_shell_scanner?: boolean
           codemode_vm?: boolean
@@ -3008,8 +3042,11 @@ export type ConfigEntry =
           compaction_jobs?: boolean
           sqlite_fts?: boolean
           google_ai_plan?: boolean
+          litellm?: boolean
           browser_stream_tunnel?: boolean
+          identities?: boolean
           rich_media?: boolean
+          mcp_apps?: boolean
           video_generate?:
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string } }
@@ -4746,6 +4783,7 @@ export type ExperimentalMcpAddInput = {
               readonly auth_server_metadata_url?: string
             }
           | false
+        readonly identity?: string
         readonly disabled?: boolean
         readonly codemode?: boolean
         readonly timeout?: { readonly startup?: number; readonly catalog?: number; readonly execution?: number }
@@ -4776,6 +4814,25 @@ export type ExperimentalMcpDisconnectInput = {
 }
 
 export type ExperimentalMcpDisconnectOutput = void
+
+export type ExperimentalMcpAppResourceInput = {
+  readonly server: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly sessionID: string
+  readonly uri: string
+}
+
+export type ExperimentalMcpAppResourceOutput = { location: LocationPublicRef; data: McpResourceContent }
+
+export type ExperimentalMcpAppCallInput = {
+  readonly server: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly sessionID: string
+  readonly name: string
+  readonly arguments?: { readonly [x: string]: unknown } | undefined
+}
+
+export type ExperimentalMcpAppCallOutput = { location: LocationPublicRef; data: McpAppCallResult }
 
 export type ExperimentalMcpClientTokenInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
@@ -5609,6 +5666,7 @@ export type ConfigShellsOutput = Array<ConfigShellOption>
 export type ExperimentalConfigUpdateInput = {
   readonly shell?: string | null | undefined
   readonly agents?: { readonly title?: { readonly model?: string | null } } | undefined
+  readonly experimental?: { readonly mcp_apps?: boolean | null } | undefined
 }
 
 export type ExperimentalConfigUpdateOutput = void
