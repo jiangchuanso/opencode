@@ -97,6 +97,50 @@ This is used internally and can be invoked using `@general` in messages.
 
 Learn more about [agents](https://opencode.ai/docs/agents).
 
+### Custom providers
+
+Add providers that speak the OpenAI Chat Completions API or the Anthropic Messages API directly in `opencode.jsonc`, without using the settings UI. Put the file in your project root, or in `~/.config/opencode/opencode.jsonc` for every project.
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Optional: make one of them the default model.
+  // "model": "my-openai/my-model",
+  "providers": {
+    // OpenAI Chat Completions: baseURL + /chat/completions
+    "my-openai": {
+      "name": "My OpenAI-compatible endpoint",
+      "env": ["MY_OPENAI_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://llm.example.com/v1",
+      },
+      "models": {
+        "my-model": {
+          "name": "My Model",
+        },
+      },
+    },
+    // Anthropic Messages: baseURL + /messages
+    "my-claude": {
+      "name": "My Anthropic-compatible endpoint",
+      "env": ["MY_ANTHROPIC_API_KEY"],
+      "package": "@opencode/ai/providers/anthropic-compatible",
+      "settings": {
+        "baseURL": "https://llm.example.com/anthropic/v1",
+      },
+      "models": {
+        "claude-sonnet-4-5": {
+          "name": "Claude Sonnet 4.5",
+        },
+      },
+    },
+  },
+}
+```
+
+Set the environment variables before starting OpenCode, then run `/models` and pick `my-openai/my-model` or `my-claude/claude-sonnet-4-5`. The keys under `providers` and `models` are local IDs, and `env` names the variable holding the API key. `baseURL` includes the version prefix but not the endpoint path: OpenCode appends `/chat/completions` or `/messages` itself.
+
 ### Documentation
 
 For more info on how to configure OpenCode, [**head over to our docs**](https://opencode.ai/docs).

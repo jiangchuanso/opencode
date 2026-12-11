@@ -96,6 +96,50 @@ OpenCode 内置两种 Agent，可用 `Tab` 键快速切换：
 
 了解更多 [Agents](https://opencode.ai/docs/agents) 相关信息。
 
+### 自定义 Provider
+
+无需在设置界面添加，可直接在 `opencode.jsonc` 中定义使用 OpenAI Chat Completions 或 Anthropic Messages 协议的 provider。文件放在项目根目录即可；如需对所有项目生效，放在 `~/.config/opencode/opencode.jsonc`。
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  // 可选：设置默认模型
+  // "model": "my-openai/my-model",
+  "providers": {
+    // OpenAI Chat Completions 协议：baseURL + /chat/completions
+    "my-openai": {
+      "name": "My OpenAI-compatible endpoint",
+      "env": ["MY_OPENAI_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://llm.example.com/v1",
+      },
+      "models": {
+        "my-model": {
+          "name": "My Model",
+        },
+      },
+    },
+    // Anthropic Messages 协议：baseURL + /messages
+    "my-claude": {
+      "name": "My Anthropic-compatible endpoint",
+      "env": ["MY_ANTHROPIC_API_KEY"],
+      "package": "@opencode/ai/providers/anthropic-compatible",
+      "settings": {
+        "baseURL": "https://llm.example.com/anthropic/v1",
+      },
+      "models": {
+        "claude-sonnet-4-5": {
+          "name": "Claude Sonnet 4.5",
+        },
+      },
+    },
+  },
+}
+```
+
+启动 OpenCode 前先设置对应的环境变量，然后运行 `/models` 选择 `my-openai/my-model` 或 `my-claude/claude-sonnet-4-5`。`providers` 和 `models` 下的键都是自定义 ID，`env` 指定存放 API key 的环境变量名。`baseURL` 只包含版本前缀，不包含接口路径：OpenCode 会自动追加 `/chat/completions` 或 `/messages`。
+
 ### 文档
 
 更多配置说明请查看我们的 [**官方文档**](https://opencode.ai/docs)。
