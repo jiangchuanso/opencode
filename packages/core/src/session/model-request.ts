@@ -5,7 +5,6 @@ import {
   AssistantMessage,
   GenerationOptions,
   type GenerationOptionsFields,
-  LanguageModel,
   type LLMRequestInput,
   type LLMRequest,
   Media,
@@ -137,7 +136,7 @@ export const baseTranscript = (input: {
     ].filter((part) => part.text.length > 0),
     // Hooks read each stored message's metadata on the messages built from it; `prepare` strips it before the request.
     messages: input.messages.flatMap((message) =>
-      toLLMMessages([message], input.model.ref, metadataKey, input.attachmentPaths).map(
+      toLLMMessages([message], input.model.ref, metadataKey, input.attachmentPaths, input.model.credentialID).map(
         (item): SessionHookMessage.RequestMessage =>
           message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
       ),
@@ -562,7 +561,7 @@ export const layer = Layer.effect(
         ...base,
         model:
           modelHook.baseURL !== undefined && modelHook.baseURL !== baseURL
-            ? LanguageModel.update(base.model, { api: base.model.api.with({ baseURL: modelHook.baseURL }) })
+            ? { ...base.model, api: base.model.api.with({ baseURL: modelHook.baseURL }) }
             : base.model,
         http: { ...base.http, headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers },
       }
