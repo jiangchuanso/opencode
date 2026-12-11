@@ -17,10 +17,8 @@ import {
   type Limits,
   mergeRequestOptions,
   type Modalities,
-  ProviderConfigurationError,
   ProviderID,
   type NativeOptions,
-  UnsupportedOperationError,
 } from "./schema/index.js"
 
 /** An API key read from `env` when none is passed, sent as `Authorization: Bearer` unless the options say otherwise. */
@@ -175,8 +173,9 @@ export type Settings<Options = {}> = Declared<Options> & {
   readonly native?: NativeOptions
 }
 
-// Option types keep index signatures so a request's `native` can carry keys the SDK doesn't know yet;
-// settings take only the declared ones, so a misspelled setting is a type error rather than a provider option.
+// Option types keep index signatures so a request's `native` type-checks with keys the SDK doesn't know yet (a
+// language API drops the ones it doesn't declare; `http.body` sends them); settings take only the declared ones, so a
+// misspelled setting is a type error rather than a provider option.
 type Declared<T> = { [K in keyof T as string extends K ? never : number extends K ? never : K]: T[K] }
 
 /** Settings for a provider whose key an `authToken` can replace: one or the other, never both. */
@@ -351,7 +350,7 @@ const select = <K extends Api.Kind>(input: Input<Apis>, kind: K, name: string | 
 
 const unsupported = (provider: string, operation: string, message: string) =>
   new AIError({
-    reason: new UnsupportedOperationError({ message, operation, provider: ProviderID.make(provider) }),
+    reason: new AIError.Unsupported({ message, operation, provider: ProviderID.make(provider) }),
   })
 
 // Package paths pass provider options flat, so every key that isn't a connection setting is one.
@@ -420,9 +419,11 @@ const bind = <A extends Apis, K extends Api.Kind>(
 // Fails when the model is made, like every other check of a provider's settings.
 const invalid = <A extends Apis>(input: Input<A>, message: string) =>
   Effect.fail(
-    new ProviderConfigurationError({
-      provider: ProviderID.make(input.id),
-      message: `${input.name ?? input.id} ${message}`,
+    new AIError({
+      reason: new AIError.ProviderConfiguration({
+        provider: ProviderID.make(input.id),
+        message: `${input.name ?? input.id} ${message}`,
+      }),
     }),
   )
 
