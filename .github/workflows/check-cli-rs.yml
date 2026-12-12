@@ -33,7 +33,9 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 (ubuntu-latest) ships a multicall coreutils as `sleep`; the discover test copies it to a file
+    # named `opencode` and runs it, which coreutils rejects. The parity suite is also calibrated on 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
       run:
