@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU32;
 use opencode_plugin_runtime::contribs::{Contrib, Contribs};
 use serde_json::Value;
 
-use super::{data_bytes, table_bytes, vec_bytes};
+use super::{data_bytes, sat_sum, string_set_bytes, table_bytes, vec_bytes};
 use crate::App;
 
 /// Appends disjoint, non-zero byte rows for remaining plugin, annotation, Files TLS, and
@@ -52,6 +52,13 @@ pub(super) fn collect(app: &App, push: &mut impl FnMut(&'static str, usize)) {
             .map_or(0, |p| p.estimated_bytes()),
     );
     push("app.files.tree_tls", crate::files::tree_scroll_tls_bytes());
+    push("app.sidebar.recent_cache", crate::view::sidebar::recent::cache_bytes());
+    push(
+        "app.sidebar.age_regions",
+        slots
+            .try_untracked(&crate::shell::view::inbox::AGE_REGIONS)
+            .map_or(0, |r| r.estimated_bytes()),
+    );
     push("app.code_view.band_keys", opencode_code_view::band_keys_bytes());
     push(
         "app.prompts.history",
@@ -169,13 +176,17 @@ pub(super) fn half_tables_bytes(
         ));
     }
     if let Ok(signals) = half.signals.try_borrow() {
-        tables = tables.saturating_add(
-            signals
-                .len()
-                .saturating_mul(size_of::<((u64, String), rune_psychoscript::JsVal)>().saturating_mul(2)),
-        );
-        for (_, name) in signals.keys() {
-            tables = tables.saturating_add(name.capacity());
+        tables = tables.saturating_add(table_bytes::<
+            u64,
+            rustc_hash::FxHashMap<String, rune_psychoscript::JsVal>,
+        >(signals.capacity()));
+        for vm_signals in signals.values() {
+            tables = tables.saturating_add(table_bytes::<String, rune_psychoscript::JsVal>(
+                vm_signals.capacity(),
+            ));
+            for name in vm_signals.keys() {
+                tables = tables.saturating_add(name.capacity());
+            }
         }
     }
     if let Ok(fire) = half.fire.try_borrow() {
@@ -227,12 +238,7 @@ pub(super) fn half_tables_bytes(
 pub(super) fn plugin_editors_and_events_bytes(plugins: &crate::plugin_host::PluginHost) -> usize {
     let mut total = plugins.titlebar_focus.as_ref().map_or(0, String::capacity);
     if let Ok(editors) = plugins.editors.try_borrow() {
-        total = total.saturating_add(table_bytes::<(String, usize), rune::TextEdit>(editors.capacity()));
-        for ((plugin, _), ed) in editors.iter() {
-            total = total
-                .saturating_add(plugin.capacity())
-                .saturating_add(ed.text.capacity());
-        }
+        total = total.saturating_add(editors.estimated_bytes());
     }
     if let Ok(reqs) = plugins.pending_requests.try_borrow() {
         total = total.saturating_add(vec_bytes(&reqs));
@@ -267,9 +273,74 @@ pub(super) fn plugin_editors_and_events_bytes(plugins: &crate::plugin_host::Plug
     total
 }
 
+fn pending_heap_bytes(p: &opencode_kit::model::Pending) -> usize {
+    use opencode_kit::model::Pending;
+    match p {
+        Pending::Permission { id, session, action, resources, message, input, .. } => id
+            .capacity()
+            .saturating_add(session.capacity())
+            .saturating_add(action.capacity())
+            .saturating_add(vec_bytes(resources))
+            .saturating_add(sat_sum(resources.iter().map(String::capacity)))
+            .saturating_add(message.capacity())
+            .saturating_add(vec_bytes(input))
+            .saturating_add(sat_sum(input.iter().map(String::capacity))),
+        Pending::Form { id, session, directory, title, fields, secret, kind } => {
+            let mut total = id
+                .capacity()
+                .saturating_add(session.capacity())
+                .saturating_add(directory.as_ref().map_or(0, String::capacity))
+                .saturating_add(title.capacity())
+                .saturating_add(vec_bytes(fields))
+                .saturating_add(kind.as_ref().map_or(0, String::capacity));
+            for f in fields {
+                total = total
+                    .saturating_add(f.key.capacity())
+                    .saturating_add(f.title.capacity())
+                    .saturating_add(f.description.capacity())
+                    .saturating_add(vec_bytes(&f.options));
+                for o in &f.options {
+                    total = total
+                        .saturating_add(o.value.capacity())
+                        .saturating_add(o.label.capacity())
+                        .saturating_add(o.description.capacity());
+                }
+            }
+            if let Some(s) = secret {
+                total = total
+                    .saturating_add(s.name.capacity())
+                    .saturating_add(s.reason.as_ref().map_or(0, String::capacity))
+                    .saturating_add(s.project_id.as_ref().map_or(0, String::capacity))
+                    .saturating_add(s.call_id.as_ref().map_or(0, String::capacity));
+            }
+            total
+        }
+    }
+}
+
+/// Estimates heap bytes owned by one server's auxiliary runtime stores (`running`, `stops`,
+/// `requests`, `pending`, and durable `unsent` outbox), deduplicating shared attachment buffers.
+pub(super) fn server_runtime_state_bytes(
+    running: &HashSet<String>,
+    stops: &crate::stop::Stops,
+    requests: &HashSet<(String, String)>,
+    pending: (&[opencode_kit::model::Pending], usize),
+    unsent: &crate::send_failed::Log,
+    seen_bytes: &mut HashSet<usize>,
+) -> usize {
+    let (pending_slice, pending_cap) = pending;
+    string_set_bytes(running)
+        .saturating_add(stops.estimated_bytes())
+        .saturating_add(table_bytes::<(String, String), ()>(requests.capacity()))
+        .saturating_add(sat_sum(requests.iter().map(|(a, b)| a.capacity().saturating_add(b.capacity()))))
+        .saturating_add(pending_cap.saturating_mul(size_of::<opencode_kit::model::Pending>()))
+        .saturating_add(sat_sum(pending_slice.iter().map(pending_heap_bytes)))
+        .saturating_add(unsent.estimated_bytes(seen_bytes))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn browser_pane_bytes(browser: &crate::browser::BrowserPane) -> usize {
-    use super::{sat_sum, string_map_bytes};
+    use super::string_map_bytes;
     let mut total = browser
         .host
         .estimated_bytes()
