@@ -1,40 +1,24 @@
 # Desktop packaging.
 #
-# Upstream builds this matrix inside its own release workflow, which depends on
-# resources the fork does not own. This workflow keeps the parts that build
-# without them and is the single implementation of desktop packaging:
-#   - Windows: unsigned nsis installer (.exe). Upstream moved signing out of the
-#     build, so the fork invokes electron-builder directly to keep shipping the .exe.
-#   - Linux: deb, plus AppImage and rpm, the other targets listed in
-#     packages/desktop/electron-builder.config.ts.
-#   - macOS is deliberately absent: its config needs Apple certificates for
-#     notarization.
+# Upstream replaced the Electron desktop with OpenCode Rune (a Rust app) and removed
+# electron-builder and electron-builder.config.ts. This workflow follows upstream:
+# it builds the Rune desktop from this repository's source with the same steps as
+# .github/workflows/_build-desktop.yml, but without upstream's AWS release
+# environment or code signing — the parts the fork cannot use.
+#   - Linux: .deb / .rpm / AppImage / .tar.zst built with the glibc 2.31 (Ubuntu 20.04)
+#     baseline, so Kylin V10 SP1 (Ubuntu 20.04 base) and newer distributions install them.
+#   - Windows: unsigned .exe installer (no Azure Trusted Signing in the fork).
+#   - macOS: absent (needs Apple notarization certificates the fork does not own).
 #
-# Both architectures are cross-compiled from the x64 hosted runners —
-# electron-builder downloads the matching Electron build — so no ARM runner is
-# needed.
-#
-# The `offline` job below is the exception: every npm and toolchain component of
-# the air-gapped bundle is host specific, so each target is built on a matching
-# runner (ubuntu-latest, ubuntu-24.04-arm, windows-latest) rather than crossed.
-# It ships the runtime downloads opencode would otherwise fetch on first use
-# (language servers, ripgrep, model catalog) as opencode-offline-<platform>-<arch>.tar.gz.
+# The `offline` job is unchanged: every npm and toolchain component of the air-gapped
+# bundle is host specific, so each target is built on a matching runner
+# (ubuntu-latest, ubuntu-24.04-arm, windows-latest) rather than crossed.
 #
 # Two ways in:
 #   - `workflow_dispatch`: pick a channel, optionally pass `tag` to create/attach
 #     a release, `prerelease` marks it as one.
 #   - `workflow_call`: publish.yml owns the release and calls this workflow with
-#     `channel: prod` and the tag it just created, so a release ships these
-#     installers instead of a CLI build.
-#
-# Channel notes:
-#   - prod and beta bundle the CLI that packages/cli/script/build.ts produces for
-#     OPENCODE_TARGET; packages/desktop/script/build.ts stages it in resources/.
-#     Each package entry builds it for its own architecture, because the runners are
-#     x64 while electron-builder cross-compiles the app.
-#   - dev downloads a published dev CLI; that npm dist-tag may no longer resolve.
-#
-# Nothing is signed and electron-builder never publishes (--publish never).
+#     `channel: prod` and the tag it just created.
 
 name: publish-desktop
 run-name: "desktop ${{ inputs.channel }} ${{ inputs.tag }}"
@@ -43,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "Desktop channel (dev bundles a CLI from npm and currently cannot resolve its pinned version)"
+        description: "Desktop channel"
         required: true
         default: prod
         type: choice
@@ -60,8 +44,6 @@ on:
         required: false
         default: true
         type: boolean
-  # Called by publish.yml: `prerelease` stays false because the caller already
-  # decided the release state from its own `draft` input.
   workflow_call:
     inputs:
       channel:
@@ -80,24 +62,19 @@ on:
         default: false
         type: boolean
 
-# Deliberately not `${{ github.workflow }}-${{ github.ref }}`: when publish.yml
-# calls this workflow its own lock is already held, so a shared group name could
-# queue the call behind the run that started it.
 concurrency: publish-desktop-${{ github.ref }}
 
 permissions:
   contents: write
 
 jobs:
-  # Runs before the matrix so the four jobs upload to one release instead of
-  # racing to create it. When publish.yml calls this workflow the release
-  # already exists, so the step below only updates the pre-release flag.
+  # Runs before the matrix so every job uploads to one release instead of racing
+  # to create it. When publish.yml calls this workflow the release already exists.
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          # --generate-notes needs the tag history.
           fetch-depth: 0
 
       - name: Ensure release
@@ -115,50 +92,24 @@ jobs:
             gh release create "$TAG" "${args[@]}"
           fi
 
-  package:
+  # Linux is the target that matters for the fork: package-linux.sh builds with a
+  # Zig glibc 2.31 cross toolchain and asserts every bundled ELF stays at or below
+  # GLIBC_2.31, so the .deb/.rpm install on Ubuntu 20.04 and Kylin V10 SP1.
+  package-linux:
     needs: release
-    # `target` is the desktop's OPENCODE_TARGET; `cli_target` is the CLI build's
-    # OPENCODE_TARGET (x64 entries bundle the -baseline CLI package). Cross-built
-    # arm64 entries need install-flags so the target's node-pty prebuild exists on
-    # the x64 runner.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            platform: win
-            arch: x64
-            target: windows-x64
-            cli_target: windows-x64-baseline
-            install_flags: ""
-            name: opencode-desktop-windows-x64
-          - os: windows-latest
-            platform: win
-            arch: arm64
-            target: windows-arm64
-            cli_target: windows-arm64
-            install_flags: --cpu=*
-            name: opencode-desktop-windows-arm64
-          - os: ubuntu-latest
-            platform: linux
-            arch: x64
-            target: linux-x64
-            cli_target: linux-x64-baseline
-            install_flags: ""
-            name: opencode-desktop-linux-x64
-          - os: ubuntu-latest
-            platform: linux
-            arch: arm64
-            target: linux-arm64
-            cli_target: linux-arm64
-            install_flags: --cpu=*
-            name: opencode-desktop-linux-arm64
+          - arch: x64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      # Release builds take their version from OPENCODE_VERSION rather than from
-      # package.json. Every later step (CLI, vite, electron-builder) reads it.
       - name: Resolve version
         shell: bash
         env:
@@ -169,141 +120,62 @@ jobs:
           if [ -z "$version" ]; then
             version="$(grep -m1 '"version"' package.json | cut -d'"' -f4)"
           fi
-          echo "OPENCODE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "OPENCODE_RUNE_VERSION=$version" >> "$GITHUB_ENV"
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          install-flags: ${{ matrix.install_flags }}
+      - name: Install Rust toolchain
+        working-directory: packages/desktop
+        run: rustup toolchain install
 
-      # electron-builder builds rpm through fpm, which shells out to rpmbuild.
-      - name: Install Linux packaging tools
-        if: runner.os == 'Linux'
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm
+          sudo apt-get install -y --no-install-recommends clang cmake pkg-config nasm binutils zstd jq \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev rpm squashfs-tools
+          bash packages/desktop/scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
 
-      # The desktop ships the CLI binary as resources/opencode-cli and refuses to
-      # package without it, so prod/beta need a built distribution. Building it here
-      # is what lets the four architectures run in parallel; OPENCODE_TARGET selects
-      # the binary that matches the app electron-builder is about to cross-compile.
-      - name: Build CLI distribution
-        if: inputs.channel != 'dev'
-        working-directory: packages/cli
-        shell: bash
-        env:
-          # "latest" is the only channel name service discovery agrees on. Any other
-          # one renames the registration file (service-<channel>.json) and moves the
-          # default port, so the packaged app would never find the service it started.
-          OPENCODE_CHANNEL: latest
-          OPENCODE_TARGET: ${{ matrix.cli_target }}
-          NODE_OPTIONS: ${{ runner.os == 'Windows' && '--max-old-space-size=4096' || '' }}
-        run: bun run script/build.ts
+      - name: Build and package Linux desktop
+        run: bash script/fork-build-linux.sh "${{ matrix.arch }}" "$RUNNER_TEMP/fork-desktop"
 
-      # Copies the channel icons/metainfo into resources/, stages the CLI binary and
-      # builds out/. Without OPENCODE_TARGET it resolves the host architecture and
-      # bundles an x64 CLI (and x64 node-pty) into an arm64 app.
-      - name: Build desktop assets
-        run: bun run --cwd packages/desktop build
-        env:
-          OPENCODE_CHANNEL: ${{ inputs.channel }}
-          OPENCODE_TARGET: ${{ matrix.target }}
-
-      # Upstream replaced package:win / package:linux with `bun run pack`, which
-      # writes an unpacked Windows app to the repository-root dist/desktop for a
-      # separate signing job. The fork has no signing job and ships installers, so
-      # call electron-builder directly to keep .exe/deb/AppImage/rpm in
-      # packages/desktop/dist, where the verification, upload and release steps
-      # below expect them. --publish never keeps electron-builder away from the
-      # GitHub release config in electron-builder.config.ts (upstream repository).
-      - name: Package ${{ matrix.arch }}
-        working-directory: packages/desktop
-        run: bunx electron-builder --${{ matrix.platform }} --${{ matrix.arch }} --publish never --config electron-builder.config.ts
-        env:
-          OPENCODE_CHANNEL: ${{ inputs.channel }}
-          OPENCODE_TARGET: ${{ matrix.target }}
-          GH_TOKEN: ${{ github.token }}
-
-      # Kylin V10 SP1 desktop is an Ubuntu 20.04 base: dpkg, glibc 2.31, GTK 3 and
-      # a hicolor/pixmaps icon lookup. Inspect the deb instead of trusting the
-      # packager, because a missing icon or a glibc built past 2.31 only shows up
-      # on the target machine.
-      - name: Verify deb installability
-        if: runner.os == 'Linux'
+      - name: Verify deb installability (Kylin V10 SP1 / Ubuntu 20.04)
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-
-          debs=(packages/desktop/dist/*.deb)
-          if [ ${#debs[@]} -eq 0 ]; then
-            echo "::error::no deb was produced"
-            exit 1
-          fi
+          debs=("$RUNNER_TEMP"/fork-desktop/*.deb)
+          if [ ${#debs[@]} -eq 0 ]; then echo "::error::no deb was produced"; exit 1; fi
           deb="${debs[0]}"
-
           echo "== $(basename "$deb") $(dpkg-deb -f "$deb" Architecture)"
           dpkg-deb -f "$deb" Depends
-
           stage="$(mktemp -d)"
           dpkg-deb -x "$deb" "$stage"
-
           launcher="$(find "$stage/usr/share/applications" -name '*.desktop' ! -name 'opencode-desktop.desktop' | head -n 1)"
-          if [ -z "$launcher" ]; then
-            echo "::error::deb installs no desktop entry"
-            exit 1
-          fi
-          if ! grep -q '^Icon=' "$launcher"; then
-            echo "::error::desktop entry has no Icon"
-            exit 1
+          if [ -z "$launcher" ] || ! grep -q '^Icon=' "$launcher"; then
+            echo "::error::deb installs no usable desktop entry"; exit 1
           fi
           grep -E '^(Exec|Icon|StartupWMClass)=' "$launcher"
-
-          # A product name with a space produces an Exec path that is split in two.
-          launcher_exec="$(sed -n 's/^Exec=//p' "$launcher" | head -n 1)"
-          launcher_exec="${launcher_exec%% *}"
-          if [ ! -f "$stage$launcher_exec" ]; then
-            echo "::error::Exec target $launcher_exec is not installed by the deb"
-            exit 1
-          fi
-
           icons="$(find "$stage/usr/share/icons/hicolor" -name '*.png' | wc -l)"
           echo "hicolor icons: $icons"
-          if [ "$icons" -eq 0 ]; then
-            echo "::error::deb installs no hicolor icon"
-            exit 1
-          fi
-          pixmaps="$(find "$stage/usr/share/pixmaps" -name '*.png' | wc -l)"
-          if [ "$pixmaps" -eq 0 ]; then
-            echo "::error::deb installs no pixmaps fallback icon"
-            exit 1
-          fi
-
-          # Upstream dropped the trailing .desktop from the Linux executable so
-          # AppImage does not parse the ELF as a desktop entry. Derive the binary
-          # from the verified Exec target instead of hard-coding a filename.
+          if [ "$icons" -eq 0 ]; then echo "::error::deb installs no hicolor icon"; exit 1; fi
+          launcher_exec="$(sed -n 's/^Exec=//p' "$launcher" | head -n 1)"
+          launcher_exec="${launcher_exec%% *}"
           binary="$stage$launcher_exec"
-          if [[ "$launcher_exec" != /opt/* ]]; then
-            echo "::error::deb installs no application binary under /opt"
-            exit 1
-          fi
+          if [ ! -f "$binary" ]; then echo "::error::Exec target $launcher_exec not installed"; exit 1; fi
           required="$(objdump -T "$binary" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
-          required="${required#GLIBC_}"
           echo "highest glibc symbol needed: ${required:-none}"
-          if [ -n "$required" ] && [ "$(printf '%s\n%s\n' 2.31 "$required" | sort -V | tail -n 1)" != "2.31" ]; then
-            echo "::warning::bundled Electron needs glibc $required but Kylin V10 SP1 ships 2.31"
+          if [ -n "$required" ] && [ "$(printf '%s\n%s\n' 2.31 "${required#GLIBC_}" | sort -V | tail -n 1)" != "2.31" ]; then
+            echo "::error::binary needs glibc ${required#GLIBC_} but Ubuntu 20.04 ships 2.31"; exit 1
           fi
-
           rm -rf "$stage"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ matrix.name }}-${{ inputs.channel }}
+          name: opencode-desktop-linux-${{ matrix.arch }}-${{ inputs.channel }}
           if-no-files-found: error
           path: |
-            packages/desktop/dist/*.exe
-            packages/desktop/dist/*.deb
-            packages/desktop/dist/*.AppImage
-            packages/desktop/dist/*.rpm
+            ${{ runner.temp }}/fork-desktop/*.deb
+            ${{ runner.temp }}/fork-desktop/*.rpm
+            ${{ runner.temp }}/fork-desktop/*.AppImage
+            ${{ runner.temp }}/fork-desktop/*.tar.zst
 
       - name: Attach to release
         if: inputs.tag != ''
@@ -313,14 +185,83 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           shopt -s nullglob
-          files=(packages/desktop/dist/*.exe packages/desktop/dist/*.deb packages/desktop/dist/*.AppImage packages/desktop/dist/*.rpm)
+          files=("$RUNNER_TEMP"/fork-desktop/*.deb "$RUNNER_TEMP"/fork-desktop/*.rpm \
+                 "$RUNNER_TEMP"/fork-desktop/*.AppImage "$RUNNER_TEMP"/fork-desktop/*.tar.zst)
           gh release upload "$TAG" "${files[@]}" --clobber
 
-  # Air-gapped payload for the desktop channel: mirrors the runtime cache layout,
-  # so the target host only needs to extract it into <cache>/opencode. Built per
-  # target on a matching runner because the npm and toolchain components use
-  # host specific .bin shims (`--allow-cross` would silently drop all fifteen
-  # of them).
+  # Windows stays unsigned in the fork: build the stage and wrap it into an
+  # installer with the same package.ps1 upstream uses (minus Azure signing).
+  package-windows:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: windows-x64
+          - arch: arm64
+            target: windows-arm64
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Resolve version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [ -z "$version" ]; then
+            version="$(grep -m1 '"version"' package.json | cut -d'"' -f4)"
+          fi
+          echo "OPENCODE_RUNE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "OPENCODE_RUNE_BUILD_CHANNEL=beta" >> "$GITHUB_ENV"
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/packages/desktop/target/aarch64-pc-windows-msvc" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust toolchain
+        working-directory: packages/desktop
+        shell: bash
+        run: |
+          rustup toolchain install
+          if [ "${{ matrix.arch }}" = "arm64" ]; then rustup target add aarch64-pc-windows-msvc; fi
+
+      - name: Stamp Windows crate version
+        working-directory: packages/desktop
+        shell: bash
+        run: apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
+
+      - name: Build unsigned Windows installer
+        working-directory: packages/desktop
+        shell: pwsh
+        run: |
+          apps/installer/scripts/package.ps1 -Out "$env:RUNNER_TEMP/raw" -Arch "${{ matrix.arch }}" -NoPgo
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/out" | Out-Null
+          Get-ChildItem "$env:RUNNER_TEMP/raw" -Filter "*-setup.exe" | ForEach-Object {
+            $dest = if ("${{ matrix.arch }}" -eq "x64") { "opencode-desktop-windows-x64.exe" } else { "opencode-desktop-windows-arm64.exe" }
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path "$env:RUNNER_TEMP/out" $dest) -Force
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opencode-desktop-windows-${{ matrix.arch }}-${{ inputs.channel }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/out/*.exe
+
+      - name: Attach to release
+        if: inputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/out/*.exe)
+          gh release upload "$TAG" "${files[@]}" --clobber
+
   offline:
     needs: release
     strategy:
