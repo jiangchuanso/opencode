@@ -50,7 +50,12 @@ export OPENCODE_BROWSER_CEF_TRUST="sha256:$c_sha"
 export OPENCODE_OFFICE_ENGINE_TRUST="sha256:$o_sha"
 
 apps/desktop/scripts/set-crate-version.sh "$PWD" "$VERSION"
-cargo build --locked -p opencode-desktop --profile "$PROFILE"
+# The desktop compiles the version/channel banner from OPENCODE_RUNE_VERSION and
+# OPENCODE_RUNE_BUILD_CHANNEL as option_env! constants; without them at compile
+# time the binary reports "(local)" and package-linux.sh's version check fails.
+OPENCODE_RUNE_VERSION="$VERSION" \
+OPENCODE_RUNE_BUILD_CHANNEL="$BUILD_CHANNEL" \
+  cargo build --locked -p opencode-desktop --profile "$PROFILE"
 
 raw="$out/raw"
 mkdir -p "$raw"
