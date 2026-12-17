@@ -252,7 +252,7 @@ fn listed(app: &App, owner: &Plugin, list: &JsFn, plugin: &str, panel: &str, ses
     if let Some(t0) = t0 {
         crate::files::trace::plugin(plugin, "list", &format!("{panel}:{session}"), &format!("{open:?}"), t0.elapsed().as_micros() as u64);
     }
-    let tabs: Rc<[PanelTab]> = answer.and_then(|d| d.decode::<Vec<PanelTab>>().ok()).unwrap_or_default().into();
+    let tabs: Rc<[PanelTab]> = answer.and_then(|d| opencode_plugin_runtime::js::decode_data::<Vec<PanelTab>>(&d).ok()).unwrap_or_default().into();
     let read = stamp_surface_deps(app, plugins, &reads);
     let mut map = plugins.panel_listed.borrow_mut();
     let entry = Listed { asked, reads, read, tabs: Rc::clone(&tabs) };
@@ -382,7 +382,7 @@ fn active_resize_axes(app: &App, pane: SessionPane, mobile: bool) -> (bool, bool
     if mobile {
         return (false, false);
     }
-    let side = app.kernel.slots.get(&crate::panels::SIDE);
+    let side = app.kernel.slots.untracked(&crate::panels::SIDE);
     let sidebar_dragging = is_sidebar_dragging(app);
     match pane {
         SessionPane::Side | SessionPane::Split => (
@@ -460,6 +460,7 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
     let compact = if !ctx.mobile {
         let tab_key = crate::panels::panel_key(ctx.plugin, &ctx.tab.id);
         let root = app.panel_root(ctx.session_id);
+        let _paused = rune::tracked::Paused::new();
         crate::panels::width::active_compact_in_pane(app, ctx.pane)
             .is_some_and(|(sid, key)| sid == root && key == tab_key)
     } else {
@@ -639,9 +640,9 @@ fn asleep_launchers(app: &App, ctx: &PanelSessionCtx) -> Vec<PanelLauncherDesc> 
 /// Opens entry `id` of plugin `plugin`: runs its `session.panel` item `id` (whose row keys as
 /// Desktop's launcher does, `side-launch-<plugin>-<id>`), else opens panel `id`'s tab in `pane`.
 pub fn open_entry(app: &mut App, plugin: &str, id: &str, pane: SessionPane, tx: &mut Tx) {
-    let _ = crate::plugin_host::ensure_plugin_running(app, plugin);
     let session = app.active_session_id().unwrap_or_default().to_owned();
     if !commands::run_menu_item(app, &format!("{plugin}.{id}"), &session, tx) {
+        let _ = crate::plugin_host::ensure_plugin_running(app, plugin);
         app.open_side_tab(&crate::panels::panel_key(plugin, id), Some(pane), false, false, tx);
     }
 }
@@ -693,7 +694,7 @@ pub fn closed_info(app: &App, plugin: &str, session: &str, tab: &PanelTabDesc) -
         Some(f) => {
             let props = props(app, &all[k], session, &tab.id, false, "side", (0.0, 0.0));
             let answer = rune::Tracked::untracked(&app.plugins).list[i].adopted_script().and_then(|s| cx::enter(app, || s.eval_fn(f, &[props]).ok()));
-            match answer.and_then(|d| d.decode::<opencode_plugin_spec::ClosedTab>().ok()) {
+            match answer.and_then(|d| opencode_plugin_runtime::js::decode_data::<opencode_plugin_spec::ClosedTab>(&d).ok()) {
                 Some(c) => c,
                 None => return ClosedTabInfo::Deny,
             }
