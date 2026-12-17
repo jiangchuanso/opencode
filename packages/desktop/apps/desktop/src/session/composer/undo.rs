@@ -41,9 +41,9 @@ pub(crate) enum Undoable {
         hidden: Vec<opencode_kit::model::SessionInfo>,
         tabs: Vec<crate::session_menu::DeletedTab>,
     },
-    /// A queued prompt of `session`, removed: it goes back into the queue where it was (into the
-    /// composer once the session's turn has ended).
-    Unqueued { session: String, removed: opencode_feature_inbox::queue::Removed },
+    /// A queued prompt of `session` on `server`, removed: it goes back into the queue where it
+    /// was (into the composer once the session's turn has ended).
+    Unqueued { server: ServerKey, session: String, removed: opencode_feature_inbox::queue::Removed },
     /// A comment box closed with words in it (`what` says which): it opens again with them.
     Comment(crate::line_comments::Discarded),
     /// Sidebar sections as they were before one was removed: they come back, tabs and all.
@@ -351,6 +351,101 @@ pub(crate) fn visit_pending_deleted_tabs<'a>(
     }
 }
 
+/// Drops matching `(server, gone)` hidden sessions and detached tabs from pending (uncommitted)
+/// delete undo offers so an external deletion during the undo window is neither re-persisted by
+/// `save_tabs` nor resurrected by Undo or a failed deferred delete.
+pub(crate) fn prune_pending_deleted(
+    s: &mut App,
+    server: &ServerKey,
+    gone: &[String],
+    tab_matches: impl Fn(&crate::session_menu::DeletedTab) -> bool,
+) -> bool {
+    let is_gone = |id: &str| gone.iter().any(|g| g == id);
+    let any = rune::Tracked::untracked(&s.composer_ext.undos).offers.iter().any(|offer| match &offer.what {
+        Undoable::Deleted { server: srv, session, hidden, tabs } => {
+            tabs.iter().any(&tab_matches)
+                || (*srv == *server && (is_gone(session.as_str()) || hidden.iter().any(|h| is_gone(h.id.as_str()))))
+        }
+        Undoable::DeletedMany(all) => all.iter().any(|entry| {
+            entry.tabs.iter().any(&tab_matches)
+                || (entry.server == *server
+                    && (is_gone(entry.session.as_str()) || entry.hidden.iter().any(|h| is_gone(h.id.as_str()))))
+        }),
+        _ => false,
+    });
+    if !any {
+        return false;
+    }
+    let mut removed = false;
+    let mut dismissed = Vec::new();
+    s.composer_ext.undos.offers.retain_mut(|offer| match &mut offer.what {
+        Undoable::Deleted { server: srv, session, hidden, tabs } => {
+            let (bt, bh) = (tabs.len(), hidden.len());
+            tabs.retain(|item| !tab_matches(item));
+            if *srv == *server {
+                hidden.retain(|h| !is_gone(h.id.as_str()));
+                if is_gone(session.as_str()) {
+                    dismissed.push(offer.toast);
+                    removed = true;
+                    return false;
+                }
+            }
+            removed |= tabs.len() != bt || hidden.len() != bh;
+            true
+        }
+        Undoable::DeletedMany(all) => {
+            let ba = all.len();
+            all.retain_mut(|entry| {
+                let (bt, bh) = (entry.tabs.len(), entry.hidden.len());
+                entry.tabs.retain(|item| !tab_matches(item));
+                if entry.server == *server {
+                    entry.hidden.retain(|h| !is_gone(h.id.as_str()));
+                    if is_gone(entry.session.as_str()) {
+                        removed = true;
+                        return false;
+                    }
+                }
+                removed |= entry.tabs.len() != bt || entry.hidden.len() != bh;
+                true
+            });
+            removed |= all.len() != ba;
+            if all.is_empty() {
+                dismissed.push(offer.toast);
+                return false;
+            }
+            true
+        }
+        _ => true,
+    });
+    for toast in dismissed {
+        crate::status_toast::dismiss_id(s, toast);
+    }
+    removed
+}
+
+/// Drops pending [`Undoable::Unqueued`] offers belonging to `server` and dismisses their toasts.
+pub(crate) fn prune_unqueued_for_server(s: &mut App, server: &ServerKey) {
+    use crate::servers::runtime::same_peer_key;
+    let any = rune::Tracked::untracked(&s.composer_ext.undos).offers.iter().any(|offer| {
+        matches!(&offer.what, Undoable::Unqueued { server: srv, .. } if same_peer_key(srv, server))
+    });
+    if !any {
+        return;
+    }
+    let mut dismissed = Vec::new();
+    s.composer_ext.undos.offers.retain(|offer| {
+        if matches!(&offer.what, Undoable::Unqueued { server: srv, .. } if same_peer_key(srv, server)) {
+            dismissed.push(offer.toast);
+            false
+        } else {
+            true
+        }
+    });
+    for toast in dismissed {
+        crate::status_toast::dismiss_id(s, toast);
+    }
+}
+
 /// The app quits: everything still waiting on its toast is done now.
 pub(crate) fn commit_all(s: &mut App) {
     let toasts: Vec<u64> = s.composer_ext.undos.offers.iter().filter(|o| o.what.deferred()).map(|o| o.toast).collect();
@@ -376,7 +471,9 @@ fn run(s: &mut App, what: Undoable, toast: u64, tx: &mut Tx) {
         Undoable::Archived => {}
         Undoable::Server { server, index } => crate::servers::put_back(server, index),
         Undoable::Deleted { server, session, hidden, tabs } => s.undelete(&server, &session, hidden, tabs, tx),
-        Undoable::Unqueued { session, removed } => s.unwithdraw(&session, removed),
+        Undoable::Unqueued { server, session, removed } => {
+            let _ = crate::servers::runtime::with_server(s, &server, |s| s.unwithdraw(&session, removed));
+        }
         Undoable::Comment(discarded) => s.restore_discarded_comment(discarded, tx),
         Undoable::Sections(doc) => crate::tabs::sections::put_back(s, *doc, toast),
         Undoable::DeletedMany(all) => {

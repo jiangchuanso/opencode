@@ -1496,7 +1496,6 @@ declare module "opencode:plugin" {
       sqlite_fts?: boolean
       portkey?: boolean
       bifrost?: boolean
-      gateway_discovery?: boolean
       identity_status?: boolean
       browser_stream_tunnel?: boolean
       rich_media?: boolean
@@ -2203,9 +2202,17 @@ declare module "opencode:plugin" {
     text: string
     language?: string
     duration?: number
+    segments?: GenerateTranscriptionTiming[]
+    words?: GenerateTranscriptionTiming[]
     cost?: MoneyUSD
     tokens?: GenerateUsage
     native?: GenerateNative
+  }
+
+  export type GenerateTranscriptionTiming = {
+    text: string
+    startSeconds: number
+    endSeconds: number
   }
 
   /** Token counts, when the provider reports them */
@@ -2754,6 +2761,7 @@ declare module "opencode:plugin" {
     experimental?: {
       speed?: ModelSpeed
       promotion?: ModelPromotion
+      defaultVariant?: string
     }
     time: {
       released: number
@@ -5186,6 +5194,7 @@ declare module "opencode:plugin" {
           audio: GenerateFile
           language?: string
           prompt?: string
+          timestamps?: "segment" | "word"
         }) => Promise<GenerateTranscriptionResult>
         video: {
           create: (input: {

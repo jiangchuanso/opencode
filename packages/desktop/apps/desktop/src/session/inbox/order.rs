@@ -53,7 +53,8 @@ pub struct Shown {
     pub server: ServerKey,
     pub id: String,
     pub directory: String,
-    pub working: bool,
+    /// Cache the age origin so the clock never rescans jobs for each row on each frame.
+    pub working_since: opencode_kit::model::OptTimestamp,
     /// Its card's key (`ib-` and `Entry::key`), made once per reading.
     pub key: String,
 }
@@ -185,7 +186,13 @@ pub fn inbox_successor(keys: &[String], key: &str, available: impl Fn(&str) -> b
 }
 
 fn shown(e: &Entry<'_>) -> Shown {
-    Shown { server: e.server.clone(), id: e.session.id.to_string(), directory: e.session.directory.clone(), working: e.status == crate::inbox_model::InboxStatus::Working, key: format!("ib-{}", e.key()) }
+    Shown {
+        server: e.server.clone(),
+        id: e.session.id.to_string(),
+        directory: e.session.directory.clone(),
+        working_since: opencode_kit::model::OptTimestamp::from_option(e.since.filter(|_| e.status == crate::inbox_model::InboxStatus::Working)),
+        key: format!("ib-{}", e.key()),
+    }
 }
 
 thread_local! {
@@ -416,6 +423,39 @@ impl App {
         false
     }
 
+    /// Handles a server-pushed `session.archived` event for session `id` on `server`.
+    /// Preserves [`Self::on_server_inbox_removed`] in Inbox layout; in tab-strip layouts, skips
+    /// sessions with an archive or unarchive move still in flight (so an Archive followed by Undo
+    /// before its SSE echo arrives does not re-close the restored tab) and queues matching open
+    /// non-draft session tabs not already pending close through
+    /// [`crate::tabs::strip_motion::close`] so the active page switches away and closed tabs
+    /// remain recoverable via recently closed (`⇧⌘T`). Returns `(moved, closed)`: `moved` is
+    /// `true` only when navigation switched away from the archived session (matching
+    /// [`Self::on_server_inbox_removed`]), and `closed` is `true` when at least one matching
+    /// tab-strip tab was queued for close or closed (`false` in Inbox layout).
+    pub(crate) fn on_server_session_archived(&mut self, server: &ServerKey, id: &str, tx: &mut rune::Tx) -> (bool, bool) {
+        if self.tab_layout() == crate::layout_state::TabLayout::Inbox {
+            return (self.on_server_inbox_removed(server, id, &[], true, tx), false);
+        }
+        if self.sidebar_inbox.moves.pending(server, id) {
+            return (false, false);
+        }
+        let uids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_draft() && t.server == *server && t.id == id && !crate::tabs::strip_motion::closing(self, t))
+            .map(crate::tabs::Tab::uid)
+            .collect();
+        if uids.is_empty() {
+            return (false, false);
+        }
+        let moved = self.current_tab_str().is_some_and(|cur| uids.iter().any(|u| u.as_str() == cur));
+        for uid in &uids {
+            crate::tabs::strip_motion::close(self, uid, tx);
+        }
+        (moved, true)
+    }
+
     /// Whether the inbox shows root session `id` of `server` on its Working shelf: Working is
     /// placed there and the session is in `inbox_sections`' Working group (running, and not
     /// archived, pinned or an automation's). One session's lookup rather than the whole order, so
@@ -507,6 +547,7 @@ impl App {
             crate::session_cost::sessions_structural_version(self),
             Tracked::version(&self.recent_page),
             Tracked::version(&self.running),
+            self.kernel.slots.version(&crate::subagents::WORKING_JOBS),
             Tracked::version(&self.requests),
             Tracked::version(&self.pending),
             self.kernel.slots.version(&crate::permission::PERMISSION_SENT),
