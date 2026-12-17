@@ -111,7 +111,6 @@ impl App {
         let mut removed_drafts = Vec::new();
         for i in removed_indices.into_iter().rev() {
             let tab = self.tabs.remove(i);
-            self.notify_tab_closed_groups(&tab);
             match tab.kind {
                 crate::tabs::TabKind::Session => closed_sessions.push(tab.into_server_id()),
                 crate::tabs::TabKind::Draft => {
@@ -204,6 +203,7 @@ impl App {
         {
             self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.forget_server(key);
         }
+        crate::mentions::forget_server(self, key);
     }
 }
 

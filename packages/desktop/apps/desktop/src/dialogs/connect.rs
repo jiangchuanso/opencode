@@ -63,7 +63,6 @@ fn connected_start_dir(s: &App) -> Option<String> {
 fn open_connected_draft(s: &mut App, dir: Option<String>, key: &str, model: opencode_kit::model::ModelRef, tx: &mut Tx) {
     let dir = dir.or_else(|| connected_start_dir(s)).filter(|d| !d.is_empty());
     let server = crate::servers::runtime::active(s).clone();
-    let was_away = *s.route != crate::Route::Home || s.settings_open();
     s.close_settings();
     if let Some(dir) = dir {
         s.sidebar_inbox.branches.enqueue(&server, [dir.clone()]);
@@ -91,9 +90,6 @@ fn open_connected_draft(s: &mut App, dir: Option<String>, key: &str, model: open
         s.composer_ext.pickers.prefs.picked(key);
         if s.kernel.slots.get(&crate::projects::HOME_STATE).last_project.as_ref().is_some_and(|(k, _)| *k != server) {
             s.kernel.slots.get_mut(&crate::projects::HOME_STATE).last_project = None;
-        }
-        if was_away && s.project_navigation() {
-            s.kernel.slots.get(&crate::connect::CONNECT).skip_next_home_restore();
         }
         crate::projects::home::focus(s, &server);
         s.go_home(tx);
@@ -398,7 +394,7 @@ impl App {
             close_detached(self, &mut Tx::default());
         }
         self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.forget_server(key);
-        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).forget_server(key);
+        crate::mentions::forget_server(self, key);
         let mcp = self.kernel.slots.get_mut(&crate::mcp::MCP);
         let dropped_mcp = mcp.forget_server(key);
         let resync_mcp = mcp.open.as_ref().filter(|o| o.server == *key).map(|o| o.dir.clone());
