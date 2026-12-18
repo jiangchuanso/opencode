@@ -197,7 +197,7 @@ impl State {
             out = out.merge(ParkedReadiness::from_instant_due(due, now_inst));
         }
         if let Some(pfp) = fp {
-            out = out.merge(self.cold_pack.borrow().parked_readiness(pfp, now_inst));
+            out = out.merge(cold_pack::parked_readiness(&self.cold_pack.borrow(), pfp, now_inst));
         }
         out
     }
@@ -236,6 +236,13 @@ impl State {
 
     /// Whether `id`'s transcript has a gap under its boot preview still to read.
     pub(crate) fn gap(&self, id: &str) -> bool { self.gaps.contains_key(id) }
+    /// Whether a load still due for `id` (its first history, a gap, a bridge) will settle the
+    /// window when it lands.
+    pub(crate) fn awaiting_settle(&self, id: &str) -> bool {
+        self.bridges.contains_key(id)
+            || self.gaps.contains_key(id)
+            || matches!(self.histories.get(self.server(), id), Some(History::Expanding { .. } | History::Filling { .. }))
+    }
     /// Whether `id`'s first read is done: its latest page and the history behind it landed.
     pub(crate) fn first_read_done(&self, id: &str) -> bool {
         matches!(self.histories.get(self.server(), id), Some(History::Idle { .. } | History::Loading { .. } | History::Failed { .. } | History::Exhausted))

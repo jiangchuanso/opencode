@@ -2,7 +2,6 @@
 //! `opencode_plugin_runtime::contracts`) and Console (the Studio output and command bar).
 
 use std::cell::{Cell, RefCell};
-use std::collections::hash_map::Entry;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::thread::LocalKey;
@@ -27,13 +26,16 @@ use crate::plugin_host::{console, vm::Vmx};
 /// Version counters by plugin then key.
 type Versions = FxHashMap<String, FxHashMap<String, u64>>;
 
+/// Ephemeral `Store.Memory` values by plugin then name.
+type MemoryValues = FxHashMap<String, FxHashMap<String, Data>>;
+
 thread_local! {
     /// Each store value's version, by plugin then key: what memos and `Changed` follow. A session
     /// value's write also moves its store's (the bare name's), which `Version` and `Changed` read.
     static VERSIONS: RefCell<Versions> = RefCell::default();
-    /// Ephemeral process-memory store values (`Store.Memory`), keyed by `(plugin, name)`: survives
+    /// Ephemeral process-memory store values (`Store.Memory`), keyed by plugin then name: survives
     /// plugin hot reload, never touches SQLite, and resets on app restart.
-    static MEMORY: RefCell<FxHashMap<(String, String), Data>> = RefCell::default();
+    static MEMORY: RefCell<MemoryValues> = RefCell::default();
     /// Dedicated version counters for `Store.Memory`, isolated from persistent `VERSIONS`.
     static MEMORY_VERSIONS: RefCell<Versions> = RefCell::default();
     /// Monotonic counter bumped on every `Store` / `Store.Memory` write so watched-signal stamps
@@ -223,7 +225,7 @@ pub fn memory_version(plugin: &str, name: &str) -> u64 {
 
 /// Reads the current value of an ephemeral `Store.Memory` entry for `watch.rs` signal payloads.
 pub(super) fn memory_value(plugin: &str, name: &str) -> Option<Data> {
-    MEMORY.with_borrow(|m| m.get(&(plugin.to_owned(), name.to_owned())).cloned())
+    MEMORY.with_borrow(|m| m.get(plugin).and_then(|keys| keys.get(name)).cloned())
 }
 
 struct StoreHost(Rc<Vmx>);
@@ -263,15 +265,28 @@ fn memory_store(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: String, initial: Val
         let data = arg_data(ctx, args, 0)?;
         let changed = MEMORY.with_borrow_mut(|m| {
             // An absent value reads as the default, so only a different one is a change.
-            let entry = m.entry((p.to_string(), n.to_string()));
-            let changed = match &entry {
-                Entry::Occupied(e) => *e.get() != data,
-                Entry::Vacant(_) => def != data,
-            };
-            if changed {
-                entry.insert_entry(data);
+            let (plugin, name): (&str, &str) = (&p, &n);
+            if let Some(keys) = m.get_mut(plugin) {
+                if let Some(slot) = keys.get_mut(name) {
+                    if *slot == data {
+                        return false;
+                    }
+                    *slot = data;
+                    true
+                } else if def == data {
+                    false
+                } else {
+                    keys.insert(name.to_owned(), data);
+                    true
+                }
+            } else if def == data {
+                false
+            } else {
+                let mut keys = FxHashMap::default();
+                keys.insert(name.to_owned(), data);
+                m.insert(plugin.to_owned(), keys);
+                true
             }
-            changed
         });
         if changed {
             bump_versions(&MEMORY_VERSIONS, &p, &[&*n]);
@@ -423,9 +438,11 @@ pub(crate) fn session_text(plugin: &str, ns: &str, name: &str, session: &str, ke
     })
 }
 
-/// The generation of contract `id` (0 when nothing provides it).
-pub fn contract_generation(id: &str) -> u64 {
-    opencode_plugin_runtime::contracts::generation(id)
+/// The generation of contract `id` visible to `app` whose provider VM is still running (0 when none).
+pub fn contract_generation(app: &crate::App, id: &str) -> u64 {
+    opencode_plugin_runtime::contracts::live_generation(id, window_scope(app), |vm| {
+        is_contract_vm_live_in(Some(app), vm)
+    })
 }
 
 pub fn registry_generation(id: &str) -> u64 {
@@ -456,9 +473,41 @@ pub fn withdraw_vm(owner: &str, kind: Kind, vm: u64) {
     }
 }
 
-/// Whether plugin `owner`'s `kind` half currently provides any contract from `vm`.
-pub fn owns_contract_from_vm(owner: &str, kind: Kind, vm: u64) -> bool {
-    opencode_plugin_runtime::contracts::owns_any_from_vm(owner, kind, vm)
+/// Whether `matches_id(is_registry, id)` holds for any active contract or registry entry owned
+/// by `(owner, kind, scope, vm)`.
+pub fn any_contract_owned_in_scope(
+    owner: &str,
+    kind: Kind,
+    scope: u64,
+    vm: u64,
+    matches_id: impl FnMut(bool, &str) -> bool,
+) -> bool {
+    opencode_plugin_runtime::contracts::any_owned_in_scope(owner, kind, scope, vm, matches_id)
+}
+
+fn is_contract_vm_live_in(app: Option<&crate::App>, vm_id: u64) -> bool {
+    if let Some(app) = app
+        && rune::Tracked::untracked(&app.plugins).list.iter().any(|p| {
+            p.script()
+                .and_then(crate::plugin_host::runtime::engine::as_script)
+                .is_some_and(|s| s.vm_id() == Some(vm_id))
+        })
+    {
+        return true;
+    }
+    crate::plugin_host::runtime::app_half::each(|a| {
+        crate::plugin_host::runtime::engine::as_script(&*a.script)
+            .is_some_and(|s| s.vm_id() == Some(vm_id))
+            .then_some(())
+    })
+    .into_iter()
+    .next()
+    .is_some()
+}
+
+fn is_contract_vm_live(vm_id: u64) -> bool {
+    cx::with_app(|app| is_contract_vm_live_in(Some(app), vm_id))
+        .unwrap_or_else(|| is_contract_vm_live_in(None, vm_id))
 }
 
 fn invoke_contract_in_vm(vm_id: u64, f: &JsFn, args: &[Data]) -> Result<Data, String> {
@@ -509,6 +558,7 @@ fn contracts(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                 crate::files::trace::plugin(plugin, "contract", name, args, us);
             },
             invoke_in_vm: invoke_contract_in_vm,
+            is_vm_live: is_contract_vm_live,
         },
     )?;
     // Reserve `"browser"` for the host-provided narrow contract (`UP-095-3P-CONTRACT`, official
