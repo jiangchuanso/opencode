@@ -146,7 +146,7 @@ fn recall_step_failure(host: &mut dyn RewindHost, session: &str, ty: &str, assis
             match item {
                 Message::Note { .. } | Message::Compaction(_) => return None,
                 Message::Notice(n)
-                    if matches!(n.kind, NoticeKind::Idle | NoticeKind::Restart | NoticeKind::Finished(_) | NoticeKind::Job { .. }) =>
+                    if matches!(n.kind, NoticeKind::Idle(_) | NoticeKind::Restart | NoticeKind::Finished(_) | NoticeKind::Job { .. }) =>
                 {
                     return None;
                 }
@@ -195,7 +195,7 @@ pub fn recall_recent_limit(host: &mut dyn RewindHost, session: &str) -> bool {
         let last = t
             .messages
             .iter()
-            .rfind(|m| !matches!(m, Message::Notice(n) if matches!(n.kind, NoticeKind::Idle)))?;
+            .rfind(|m| !matches!(m, Message::Notice(n) if matches!(n.kind, NoticeKind::Idle(_))))?;
         let Message::Assistant(a) = last else { return None };
         let failure = a.failure()?;
         let completed = a.completed.get()?;
@@ -249,10 +249,11 @@ fn commit(host: &mut dyn RewindHost, session: &str, attempt: Attempt, message: S
     // The fixture and the storybook act as if the server agreed at once: the prompt and what
     // followed it leave, as a `session.revert.committed` event makes them.
     if host.is_simulated() {
-        if let Some(t) = host.transcript_mut(session)
-            && let Some(at) = t.messages.iter().position(|m| m.id() == message)
+        if let Some(at) = host
+            .transcript(session)
+            .and_then(|t| t.messages.iter().position(|m| m.id() == message))
         {
-            t.messages.truncate(at);
+            host.truncate_transcript(session, at);
         }
         return settled(host, session, attempt.0, true);
     }
