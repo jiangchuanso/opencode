@@ -31,7 +31,9 @@ use machine::{Effect, Event, Onto, Point, Rect, State, Timer};
 
 /// Settle delay after the last scroll tick before committing hover-driven row/flyout updates.
 const SCROLL_HOVER_SETTLE_SECS: f64 = 0.14;
-const SCROLL_HOVER_WAKE_KEY: WakeKey = WakeKey::new(0x7069_636b_6572_7363);
+const SCROLL_HOVER_WAKE_KEY: WakeKey = WakeKey::new(0x7069_636b_6572_7330);
+/// Unique even ASCII `WakeKey` (`b"pkr_hov0"`, LSB `0`) for flyout open/aim/warm hover timers.
+const HOVER_WAIT_WAKE_KEY: WakeKey = WakeKey::new(0x706b_725f_686f_7630);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum PendingScrollRow {
@@ -98,6 +100,10 @@ pub struct Hover {
     row_at: Cell<Option<Point>>,
     /// The arrow keys have moved through the results since the query last changed.
     pub navigated: bool,
+    /// Keeps `poll_ops` from reopening the flyout on query or row refreshes after an explicit
+    /// keyboard exit from `#effort-flyout` (`Escape`, `Left`, typing, or IME commit) until
+    /// selection moves, the pointer hovers/scrolls, or the flyout is explicitly reopened.
+    suppressed: bool,
     /// The query and the rows the list last revealed its highlight for.
     revealed: Option<(String, u64)>,
     /// Cached `FxHasher` digest of the last [`super::PickerItems`] slice keyed by a [`Weak`]
@@ -110,6 +116,10 @@ pub struct Hover {
     flyout: Cell<Option<Rect>>,
     /// The flyout's option under the pointer, by the model whose flyout it is.
     lit: Option<(String, String)>,
+    /// Active IME preedit text received while `#effort-flyout` holds focus (Rune's
+    /// `sync_input_focus` calls `cancel_composition()` on any unfocused bound `TextEdit`, and
+    /// moving focus mid-composition triggers a host IME reset).
+    ime_preedit: Option<String>,
     /// Untracked scroll-activity gate keeping row-enter/move hover suppression alive through
     /// native scroll ownership and trackpad momentum.
     scroll: Rc<RefCell<ScrollGate>>,
@@ -118,6 +128,40 @@ pub struct Hover {
 impl Hover {
     pub(super) fn option(&self) -> Option<usize> {
         match self.state { State::Keyed { option, .. } => option, _ => None }
+    }
+    /// Drops keyboard option selection inside the flyout without changing focus (used when focus
+    /// leaves `#effort-flyout` via Tab or a pointer click elsewhere in the dialog).
+    pub(super) fn clear_option(&mut self) {
+        if let State::Keyed { option, .. } = &mut self.state {
+            *option = None;
+        }
+    }
+    /// Suppresses automatic `poll_ops` reopen until selection moves, the pointer hovers/scrolls,
+    /// or the flyout is explicitly reopened (called after keyboard exit from `#effort-flyout`).
+    pub(crate) fn suppress_reopen(&mut self) {
+        self.suppressed = true;
+    }
+    /// Active IME preedit text held while `#effort-flyout` owns the input method.
+    pub(crate) fn ime_preedit(&self) -> Option<&str> {
+        self.ime_preedit.as_deref()
+    }
+    /// Whether `#effort-flyout` is currently tracking an open IME composition.
+    pub(crate) fn is_composing(&self) -> bool {
+        self.ime_preedit.is_some()
+    }
+    /// Replaces the active `#effort-flyout` IME preedit, clearing it when `text` is empty.
+    pub(crate) fn set_ime_preedit(&mut self, text: &str) {
+        if text.is_empty() {
+            self.ime_preedit = None;
+            return;
+        }
+        match &mut self.ime_preedit {
+            Some(slot) => {
+                slot.clear();
+                slot.push_str(text);
+            }
+            None => self.ime_preedit = Some(text.to_owned()),
+        }
     }
     /// As the list opens: the highlight is the keys' until the pointer moves.
     pub fn fresh() -> Hover {
@@ -137,10 +181,13 @@ impl Hover {
     fn timer_due(&mut self, now: f64, tx: &mut Tx) -> Option<(Timer, Attempt)> {
         let Wait::Due { kind, attempt, at } = self.wait else { return None };
         if now + 1e-6 < at {
-            tx.wake_at(at);
+            tx.wake_at_key(HOVER_WAIT_WAKE_KEY, at);
             return None;
         }
         self.wait = Wait::Idle;
+        if now < at {
+            tx.cancel_wake(HOVER_WAIT_WAKE_KEY);
+        }
         Some((kind, attempt))
     }
 
@@ -237,7 +284,21 @@ fn flyout_event_ops(s: &mut dyn ops::HoverOps, event: Event<'_>, tx: &mut Tx) {
     if matches!(event, Event::Keyboard { .. } | Event::Highlight { .. } | Event::Dismissed) {
         s.pickers().hover.clear_scroll(tx);
     }
+    if s.pickers().hover.suppressed
+        && matches!(
+            event,
+            Event::Highlight { .. }
+                | Event::Keyboard { id: Some(_) }
+                | Event::RowMoved { .. }
+                | Event::Wheel
+                | Event::Scrolled { target: Some(_) }
+                | Event::FlyoutEntered
+        )
+    {
+        s.pickers_mut().hover.suppressed = false;
+    }
     let before = s.pickers().hover.flyout_model().map(str::to_owned);
+    let before_option = s.pickers().hover.option();
     let effects = machine::step(&mut s.pickers_mut().hover.state, event);
     for effect in effects {
         match effect {
@@ -249,10 +310,37 @@ fn flyout_event_ops(s: &mut dyn ops::HoverOps, event: Event<'_>, tx: &mut Tx) {
             Effect::Schedule { kind, attempt, delay } => {
                 let at = tx.clock() + delay;
                 s.pickers_mut().hover.wait = Wait::Due { kind, attempt, at };
-                tx.wake_at(at);
+                tx.wake_at_key(HOVER_WAIT_WAKE_KEY, at);
             }
-            Effect::Cancel => s.pickers_mut().hover.wait = Wait::Idle,
+            Effect::Cancel => {
+                if !matches!(s.pickers().hover.wait, Wait::Idle) {
+                    tx.cancel_wake(HOVER_WAIT_WAKE_KEY);
+                    s.pickers_mut().hover.wait = Wait::Idle;
+                }
+            }
         }
+    }
+    let after_option = s.pickers().hover.option();
+    if before_option.is_none() && after_option.is_some() {
+        let enter = {
+            let pk = s.pickers();
+            pk.open() == Some(Kind::Model)
+                && pk.hover.flyout_model().is_some_and(|id| {
+                    pk.catalog.models.find_first_key(id).is_some()
+                        && s.picker_items().iter().any(|it| it.key == id)
+                })
+        };
+        if enter {
+            s.pickers_mut().search.focused = false;
+            tx.focus("effort-flyout", false);
+        }
+    } else if before_option.is_some()
+        && after_option.is_none()
+        && s.pickers().open() == Some(Kind::Model)
+        && matches!(tx.focused(), None | Some("effort-flyout" | "picker-search"))
+    {
+        s.pickers_mut().search.focused = true;
+        tx.focus("picker-search", false);
     }
     if s.pickers().hover.flyout_model() != before.as_deref() {
         tx.instant();
@@ -483,7 +571,11 @@ fn poll_ops(s: &mut dyn ops::HoverOps, now: f64, tx: &mut Tx) -> bool {
     if fresh {
         // A new query starts from its first row at the top, the flyout beside it
         // (`search-list.tsx:132-140`, `select-dialog.tsx:689-692`); so does the dialog opening.
-        model_keyed_ops(s, tx);
+        // Stay closed after an explicit keyboard exit from `#effort-flyout` until selection moves
+        // or the pointer hovers/scrolls.
+        if !s.pickers().hover.suppressed {
+            model_keyed_ops(s, tx);
+        }
         s.pickers_mut().hover.navigated = false;
         tx.scroll_to_y("picker-scroll", 0.0);
     } else if changed {
@@ -499,7 +591,7 @@ fn poll_ops(s: &mut dyn ops::HoverOps, now: f64, tx: &mut Tx) -> bool {
             None => tx.scroll_to_y("picker-scroll", 0.0),
         }
         // The keys' flyout follows the highlight onto the rows that landed (`onActive`).
-        if machine::keyboard_driven(&s.pickers().hover.state) {
+        if !s.pickers().hover.suppressed && machine::keyboard_driven(&s.pickers().hover.state) {
             model_keyed_ops(s, tx);
         }
     }
@@ -590,7 +682,8 @@ fn poll_ops(s: &mut dyn ops::HoverOps, now: f64, tx: &mut Tx) -> bool {
 /// row left the results or moved with the window.
 #[inline]
 pub fn poll<S: PickerHost + 'static>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
-    poll_ops(s, now, tx)
+    let card = super::presets::details::poll(s, now, tx);
+    poll_ops(s, now, tx) || card
 }
 
 /// The model list's row `key`: the pointer moving on it lights it and opens its efforts.
@@ -670,6 +763,14 @@ pub fn flyout<S: PickerHost + 'static>(e: El) -> El {
     })
 }
 
+/// Whether an effort-flyout option hover transition changes `h.lit` (checked read-only so no-op
+/// transitions skip `pickers_mut()`, `Tracked<PickersState>` bumps, and `String` clones).
+#[inline(never)]
+pub(super) fn option_hovered_changes(h: &Hover, option: &str, inside: bool) -> bool {
+    let Some(model) = h.flyout_model() else { return false };
+    inside != h.lit.as_ref().is_some_and(|(m, o)| m.as_str() == model && o.as_str() == option)
+}
+
 #[inline(never)]
 fn option_hovered_inner(h: &mut Hover, option: &str, inside: bool) {
     let Some(model) = h.flyout_model().map(str::to_owned) else { return };
@@ -683,7 +784,9 @@ fn option_hovered_inner(h: &mut Hover, option: &str, inside: bool) {
 /// One of the flyout's options: the pointer on it lights it.
 #[inline]
 pub fn option_hovered<S: PickerHost>(s: &mut S, option: &str, inside: bool) {
-    option_hovered_inner(&mut s.pickers_mut().hover, option, inside);
+    if option_hovered_changes(&s.pickers().hover, option, inside) {
+        option_hovered_inner(&mut s.pickers_mut().hover, option, inside);
+    }
 }
 
 /// The layer under the open list: the pointer leaving the rows, the flyout and the triangle

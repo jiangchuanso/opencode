@@ -14,6 +14,7 @@
 
 mod chunks;
 mod key;
+mod plans;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -30,7 +31,8 @@ use super::diff::DiffEntry;
 pub(super) use chunks::DiffLineHighlights;
 use chunks::{PreparedChunk, PreparedHunk};
 use key::{BUILTIN_HIGHLIGHTER_ID, DiffKey};
-pub(super) use key::{GapSpan, Item, file_gaps, static_virtual_row_key};
+pub(super) use key::{GapSpan, Item, file_gaps, with_virtual_row_key};
+use plans::CachedPlans;
 
 /// Active cache limits: up to 32 diff cards or 4 MiB of prepared items and token slices.
 const DIFF_PREP_CAP: usize = 32;
@@ -39,11 +41,6 @@ const DIFF_PREP_MAX_BYTES: usize = 4 << 20;
 /// Periodic maintenance trim limits; full rest clears completely.
 const DIFF_PREP_MAINT_CAP: usize = 4;
 const DIFF_PREP_MAINT_BYTES: usize = 256 << 10;
-
-/// Per-entry caps for cached virtualized band plans and interned `gap_prefix` strings so sibling
-/// cards or split panes sharing a [`PreparedDiff`] stay hot without unbounded growth.
-const DIFF_PLAN_CAP: usize = 2;
-const DIFF_GAP_PREFIX_CAP: usize = 4;
 
 /// Monotonic unique identifier assigned to each [`PreparedDiff`] so virtualized row `rune::memo`
 /// versions invalidate cleanly if a diff is evicted and rebuilt.
@@ -373,62 +370,6 @@ impl CachedWeights {
     }
 }
 
-struct CachedPlan {
-    key: PlanKey,
-    weights: CachedWeights,
-    expanded: Box<[usize]>,
-    entries: Rc<[DiffEntry]>,
-}
-
-impl CachedPlan {
-    fn heap_bytes(&self) -> usize {
-        let (ent, exp) = (self.entries.len(), self.expanded.len());
-        ent.saturating_mul(std::mem::size_of::<DiffEntry>())
-            .saturating_add(exp.saturating_mul(std::mem::size_of::<usize>()))
-            .saturating_add(self.weights.heap_bytes())
-    }
-}
-
-#[derive(Default)]
-struct CachedPlans {
-    entries: Vec<CachedPlan>,
-    gap_prefixes: Vec<Rc<str>>,
-}
-
-impl CachedPlans {
-    fn retained_bytes(&self) -> usize {
-        let mut total = std::mem::size_of::<Self>()
-            .saturating_add(
-                self.entries
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<CachedPlan>()),
-            )
-            .saturating_add(
-                self.gap_prefixes
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Rc<str>>()),
-            );
-        for plan in &self.entries {
-            total = total.saturating_add(plan.heap_bytes());
-        }
-        for prefix in &self.gap_prefixes {
-            total = total.saturating_add(prefix.len());
-        }
-        total
-    }
-
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.gap_prefixes.is_empty()
-    }
-}
-
-#[inline]
-fn promote_slice_mru<T>(items: &mut [T], pos: usize) {
-    if pos + 1 < items.len() {
-        items[pos..].rotate_left(1);
-    }
-}
-
 /// Cache slot pairing a [`PreparedDiff`] with non-owning [`Weak<FileDiff>`] handles for O(1)
 /// pointer-identity hits.
 ///
@@ -504,7 +445,7 @@ thread_local! {
 }
 
 fn rest_diff_cache() {
-    rest_trim(true);
+    rest_trim_impl(true);
 }
 
 fn promote_hit(cache: &mut VecDeque<CacheEntry>, pos: usize) -> Arc<PreparedDiff> {
@@ -624,28 +565,7 @@ pub(super) fn lookup_plan(
         let Some(plans) = entry.plans.as_deref_mut() else {
             return (None, None);
         };
-        let entries = plans
-            .entries
-            .iter()
-            .rposition(|p| {
-                p.key == *key
-                    && p.expanded.len() == open_count
-                    && p.weights.matches(weights)
-                    && p.expanded.iter().all(|&gi| is_open(gi))
-            })
-            .and_then(|pos| {
-                promote_slice_mru(&mut plans.entries, pos);
-                plans.entries.last().map(|p| Rc::clone(&p.entries))
-            });
-        let prefix = plans
-            .gap_prefixes
-            .iter()
-            .rposition(|p| p.as_ref() == gap_prefix)
-            .and_then(|pos| {
-                promote_slice_mru(&mut plans.gap_prefixes, pos);
-                plans.gap_prefixes.last().map(Rc::clone)
-            });
-        (entries, prefix)
+        plans.lookup(key, weights, open_count, is_open, gap_prefix)
     })
 }
 
@@ -681,75 +601,10 @@ pub(super) fn store_plan(
         }
         let plans = entry.plans.get_or_insert_default();
         if let Some(prefix) = new_prefix {
-            if let Some(pos) = plans
-                .gap_prefixes
-                .iter()
-                .rposition(|p| p.as_ref() == prefix.as_ref())
-            {
-                promote_slice_mru(&mut plans.gap_prefixes, pos);
-            } else if base
-                .saturating_add(plans.retained_bytes())
-                .saturating_add(prefix.len())
-                <= DIFF_PREP_MAX_BYTES
-            {
-                while plans.gap_prefixes.len() >= DIFF_GAP_PREFIX_CAP {
-                    plans.gap_prefixes.remove(0);
-                }
-                if plans.gap_prefixes.len() == plans.gap_prefixes.capacity() {
-                    plans.gap_prefixes.reserve_exact(1);
-                }
-                plans.gap_prefixes.push(prefix);
-                if base.saturating_add(plans.retained_bytes()) > DIFF_PREP_MAX_BYTES {
-                    plans.gap_prefixes.pop();
-                    if plans.gap_prefixes.is_empty() {
-                        plans.gap_prefixes.shrink_to_fit();
-                    }
-                }
-            }
+            plans.store_prefix(prefix, base);
         }
         if let Some((key, weights, expanded, entries)) = new_plan {
-            let plan_bytes = entries
-                .len()
-                .saturating_mul(std::mem::size_of::<DiffEntry>())
-                .saturating_add(expanded.len().saturating_mul(std::mem::size_of::<usize>()))
-                .saturating_add(weights.heap_bytes());
-            let entries_heap = plans
-                .entries
-                .iter()
-                .fold(0usize, |acc, p| acc.saturating_add(p.heap_bytes()));
-            let fits_alone = base
-                .saturating_add(plans.retained_bytes().saturating_sub(entries_heap))
-                .saturating_add(plan_bytes)
-                <= DIFF_PREP_MAX_BYTES;
-            if fits_alone {
-                plans.entries.retain(|p| {
-                    p.key != key || p.expanded != expanded || !p.weights.matches(weights)
-                });
-                while plans.entries.len() >= DIFF_PLAN_CAP
-                    || (!plans.entries.is_empty()
-                        && base
-                            .saturating_add(plans.retained_bytes())
-                            .saturating_add(plan_bytes)
-                            > DIFF_PREP_MAX_BYTES)
-                {
-                    plans.entries.remove(0);
-                }
-                if plans.entries.len() == plans.entries.capacity() {
-                    plans.entries.reserve_exact(1);
-                }
-                plans.entries.push(CachedPlan {
-                    key,
-                    weights: CachedWeights::from_borrowed(weights),
-                    expanded,
-                    entries,
-                });
-                if base.saturating_add(plans.retained_bytes()) > DIFF_PREP_MAX_BYTES {
-                    plans.entries.pop();
-                    if plans.entries.is_empty() {
-                        plans.entries.shrink_to_fit();
-                    }
-                }
-            }
+            plans.store_plan(key, weights, expanded, entries, base);
         }
         if base.saturating_add(plans.retained_bytes()) > DIFF_PREP_MAX_BYTES || plans.is_empty() {
             entry.plans = None;
@@ -761,6 +616,17 @@ pub(super) fn store_plan(
 /// Evicts cached diff preparations: clears completely on full rest, or trims to maintenance
 /// entry and byte caps during periodic sweeps.
 pub(super) fn rest_trim(full_rest: bool) {
+    #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+    {
+        rest_trim_impl(full_rest);
+    }
+    #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+    {
+        split_bridge::rest_trim(full_rest);
+    }
+}
+
+fn rest_trim_impl(full_rest: bool) {
     DIFF_PREP_CACHE.with(|cell| {
         let Ok(mut cache) = cell.try_borrow_mut() else {
             return;
@@ -782,6 +648,17 @@ pub(super) fn rest_trim(full_rest: bool) {
 
 /// Approximate UI-thread heap bytes retained in `DIFF_PREP_CACHE`.
 pub(super) fn cache_bytes() -> usize {
+    #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+    {
+        cache_bytes_impl()
+    }
+    #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+    {
+        split_bridge::cache_bytes()
+    }
+}
+
+fn cache_bytes_impl() -> usize {
     DIFF_PREP_CACHE.with(|cell| {
         cell.try_borrow().map_or(0, |v| {
             v.capacity()
@@ -791,4 +668,42 @@ pub(super) fn cache_bytes() -> usize {
                 }))
         })
     })
+}
+
+#[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+mod split_bridge {
+    use std::cell::Cell;
+
+    use super::{cache_bytes_impl, rest_trim_impl};
+    use crate::diagram::DetailsSplitBridge;
+
+    #[derive(Clone, Copy)]
+    struct DiffCacheHooks {
+        cache_bytes: fn() -> usize,
+        rest_trim: fn(bool),
+    }
+
+    thread_local! {
+        static HOOKS: Cell<Option<DiffCacheHooks>> = const { Cell::new(None) };
+    }
+
+    impl DetailsSplitBridge {
+        #[doc(hidden)]
+        pub fn install_diff_cache_hooks() {
+            HOOKS.set(Some(DiffCacheHooks {
+                cache_bytes: cache_bytes_impl,
+                rest_trim: rest_trim_impl,
+            }));
+        }
+    }
+
+    pub(super) fn rest_trim(full_rest: bool) {
+        if let Some(h) = HOOKS.get() {
+            (h.rest_trim)(full_rest);
+        }
+    }
+
+    pub(super) fn cache_bytes() -> usize {
+        HOOKS.get().map_or(0, |h| (h.cache_bytes)())
+    }
 }

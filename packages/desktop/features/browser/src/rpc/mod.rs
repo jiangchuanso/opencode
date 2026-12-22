@@ -38,7 +38,7 @@ use rune::{Tx, Waker, time::Instant};
 use serde_json::Value;
 
 pub use self::agent_tabs::{find_reusable_agent_tab, note_agent_nav, note_agent_opened_tab, on_descendant_removed, on_execution_ended, on_execution_started, on_user_selected_tab, tab_user_takeovers};
-pub use self::comes_back::{on_browser_plugin_changed, on_location_shutdown, person_came};
+pub use self::comes_back::{on_browser_plugin_changed, on_location_shutdown, person_came, wake_tab_suspended};
 use self::effects::{PollGuard, PollGuardEffect, PollScope, apply_batch_effects};
 /// True when `browser.poll` ingested CDP events, dropped events, or advanced the renderer epoch
 /// earlier in this same tick (even if `browser.poll` returned `changed == false`), preventing
@@ -75,8 +75,9 @@ pub(super) enum WorkerMsg {
         attempt: u64,
         outcome: AttachOutcome,
     },
-    /// The session's Location answered its plugin list (`AttachEffect::ListPlugins`): `any` when it names a plugin.
-    PluginsListed { server_key: ServerKey, session_id: String, generation: u64, attempt: u64, any: bool },
+    /// The session's Location answered its plugin list (`AttachEffect::ListPlugins`): `any` when
+    /// it names a plugin, and `browser_active` when `opencode.browser` is listed active.
+    PluginsListed { server_key: ServerKey, session_id: String, generation: u64, attempt: u64, any: bool, browser_active: bool },
     /// Prewarmed binary WebSocket stream connected and now owns attachment liveness (`opencode#66217`).
     StreamActivated { server_key: ServerKey, session_id: String, attempt: u64 },
     /// Liveness-owning binary WebSocket stream closed or was replaced (`opencode#66217`).
@@ -147,6 +148,7 @@ pub struct BrowserRpcState {
     holds: hold::RpcHoldManager,
     agent_tabs: agent_tabs::AgentTabTracker,
     wake: std::cell::Cell<hold::RpcWake>,
+    wake_handle: hold::RpcWakeHandle,
     idle_sweep: std::cell::Cell<idle_prune::IdleSweepState>,
     reconcile_stamp: std::cell::Cell<Option<stamp::ReconcileStamp>>,
     tabs_sync_stamp: std::cell::Cell<Option<stamp::TabsSyncStamp>>,
@@ -176,6 +178,7 @@ impl Default for BrowserRpcState {
             next_diag_scope: 1, ref_counter: 0, last_renderer_epoch: 0, active_trace_host: None,
             router: Default::default(), holds: Default::default(), agent_tabs: Default::default(),
             wake: std::cell::Cell::new(hold::RpcWake::Idle),
+            wake_handle: Default::default(),
             idle_sweep: std::cell::Cell::new(idle_prune::IdleSweepState::Idle),
             reconcile_stamp: Default::default(), tabs_sync_stamp: Default::default(),
             session_summary: Default::default(), live_tabs_cache: Default::default(),
@@ -420,10 +423,9 @@ fn min_wake(cur: &mut Option<Instant>, next: Instant) {
 fn finish_poll_wake(app: &dyn BrowserRpcHost, st: &BrowserRpcState, now: Instant, earliest: Option<Instant>, needs_rearm_wake: bool, tx: &mut Tx) {
     let combined = [earliest, idle_prune::next_wake(st), st.tunnels.next_wake()].into_iter().flatten().min();
     let mut wake = st.wake.get();
-    if let Some(delay) = wake.step(now, combined) {
-        tx.wake_after(delay);
-    }
+    let effect = wake.step(now, combined);
     st.wake.set(wake);
+    st.wake_handle.apply(effect, wake == hold::RpcWake::Idle, tx);
     if needs_rearm_wake {
         let host = &app.browser_untracked().host;
         if host.message_waker().is_some() {
@@ -463,6 +465,7 @@ pub fn poll(app: &mut dyn BrowserRpcHost, tx: &mut Tx) -> bool {
         return false;
     }
     if !app.is_live() || !app.browser_rpc_enabled() {
+        app.rpc_untracked().wake_handle.cancel(tx);
         return comes_back::deactivate_if_active(app);
     }
     let started = now_opt.unwrap_or_else(Instant::now);

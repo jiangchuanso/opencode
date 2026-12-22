@@ -16,7 +16,7 @@ pub mod overrides;
 pub mod sequence;
 pub mod view;
 
-pub use base::{KeybindRef, caps, label, sentence, types_plain_text_in_field};
+pub use base::{KeybindRef, caps, is_bare_escape, label, sentence, types_plain_text_in_field};
 pub use rune::Chord;
 pub use crate::keycap::{self, Size as KeycapSize, Tone as KeycapTone};
 pub use view::{LABEL, chips, keycaps};
@@ -124,6 +124,7 @@ pub enum Bind {
     WindowNew,
     WindowClose,
     WindowFullScreen,
+    AppQuit,
     McpToggle,
     BranchChoose,
     LocationSelect,
@@ -351,7 +352,8 @@ fn table() -> Vec<Binding> {
         row(Dictate, "prompt.dictate", key!("rune.command.prompt.dictate"), Prompt, on("mod+shift+m")),
         // Composer submit and newline shortcuts; scoped so focused panes (terminal) keep Enter.
         scoped(Submit, "prompt.submit", key!("rune.command.prompt.submit"), Prompt, on("enter")),
-        scoped(Newline, "prompt.newline", key!("rune.command.prompt.newline"), Prompt, on("shift+enter")),
+        // Option+Shift+Return also inserts a newline on macOS; elsewhere it sends in place.
+        scoped(Newline, "prompt.newline", key!("rune.command.prompt.newline"), Prompt, on("shift+enter").on(Mac, "shift+enter, alt+shift+enter")),
         scoped(SubmitAlternate, "prompt.submit.alternate", key!("rune.command.prompt.submitAlternate"), Prompt, on("mod+enter, mod+shift+enter")),
         scoped(SubmitFirst, "prompt.submit.first", key!("session.queue.first"), Prompt, on("alt+enter")),
         scoped(SubmitInPlace, "prompt.submit.inPlace", key!("rune.command.prompt.submitInPlace"), Prompt, on("ctrl+enter").on(Windows, "alt+shift+enter").on(Linux, "alt+shift+enter")),
@@ -391,6 +393,16 @@ fn table() -> Vec<Binding> {
         // keys: Toggle Full Screen is F11 (electron 44 `menu-item-roles.ts` `togglefullscreen`;
         // `native/menu.ts` builds only on macOS, where the View menu's item has Ctrl+Cmd+F).
         hidden(WindowFullScreen, "window.toggleFullScreen", key!("desktop.menu.toggleFullScreen"), General, on("f11").on(Mac, "none")),
+        // Linux's Quit accelerator (Ctrl+Q); macOS keeps AppKit's ⌘Q, Windows uses Alt+F4 to close
+        // windows, and wasm32 leaves Ctrl+Q to the host browser. Unlisted (not hidden) so a focused
+        // terminal yields Ctrl+Q unless a terminal leader key is active.
+        unlisted(
+            AppQuit,
+            "app.quit",
+            key!("desktop.backgroundNotice.quit"),
+            General,
+            if cfg!(target_arch = "wasm32") { on("none") } else { on("none").on(Linux, "ctrl+q") },
+        ),
         row(McpToggle, "mcp.toggle", key!("command.mcp.toggle"), Models, on("mod+semicolon")),
         // The new-session page's (`new-session/{workspace/selector,view,commands}.tsx`). Off macOS
         // Ctrl+Alt+B is also the Browser's launcher, which only a session has.
@@ -606,7 +618,8 @@ impl Bind {
             | Self::Rewind
             | Self::WindowNew
             | Self::WindowClose
-            | Self::WindowFullScreen => S::Global,
+            | Self::WindowFullScreen
+            | Self::AppQuit => S::Global,
         }
     }
 
@@ -622,20 +635,15 @@ impl Bind {
     }
 
     fn with_strokes<R>(self, f: impl FnOnce(&[Chord]) -> R) -> R {
-        if overrides::has_table()
-            && let Some(kb) = overrides::bindings(self.id())
-        {
-            let strokes = match kb.first() {
-                Some(seq) => seq.chords(),
-                None => &[],
-            };
-            return f(strokes);
-        }
-        let strokes = match self.default_keybind().chords().first() {
-            Some(chord) => std::slice::from_ref(chord),
-            None => &[],
-        };
-        f(strokes)
+        overrides::with_table_first_strokes(self.id(), |strokes| {
+            f(match strokes {
+                Some(strokes) => strokes,
+                None => match self.default_keybind().chords().first() {
+                    Some(chord) => std::slice::from_ref(chord),
+                    None => &[],
+                },
+            })
+        })
     }
 
     /// How the first chord reads here: "⇧⌘T" on macOS, "Ctrl+Shift+T" elsewhere, and a chord of
@@ -683,30 +691,38 @@ pub const TERMINAL_NEW: PluginBind = PluginBind { id: "terminal.new", default: "
 pub const BROWSER_RELOAD_PAGE: PluginBind = PluginBind { id: "browser.reloadPage", default: "mod+r" };
 
 impl PluginBind {
-    fn keybind(self) -> Keybind {
-        overrides::command(self.id).as_deref().cloned().unwrap_or_else(|| Keybind::new(self.default))
+    fn with_keybind<R>(&self, f: impl FnOnce(&Keybind) -> R) -> R {
+        overrides::with_command(self.id, |kb| match kb {
+            Some(kb) => f(kb),
+            None => overrides::with_default_keybind(self.default, f),
+        })
     }
 
     /// The first chord here, if any.
     pub fn chord(self) -> Option<Chord> {
-        self.keybind().chords().first().copied()
+        self.with_keybind(|kb| kb.chords().first().copied())
     }
 
-    fn strokes(self) -> Vec<Chord> {
-        overrides::bindings(self.id).map_or_else(
-            || Keybind::new(self.default).chords().first().copied().into_iter().collect(),
-            |kb| kb.first().map_or_else(Vec::new, |s| s.chords().to_vec()),
-        )
+    fn with_strokes<R>(self, f: impl FnOnce(&[Chord]) -> R) -> R {
+        overrides::with_first_strokes(self.id, |strokes| match strokes {
+            Some(strokes) => f(strokes),
+            None => overrides::with_default_keybind(self.default, |kb| {
+                f(match kb.chords().first() {
+                    Some(chord) => std::slice::from_ref(chord),
+                    None => &[],
+                })
+            }),
+        })
     }
 
     /// How the first chord reads here; "" when unbound.
     pub fn label(self) -> String {
-        sequence::label(&self.strokes())
+        self.with_strokes(sequence::label)
     }
 
     /// One string per keycap, modifiers first; one per stroke for a chord of several.
     pub fn keycaps(self) -> Vec<String> {
-        sequence::caps(&self.strokes())
+        self.with_strokes(sequence::caps)
     }
 
     /// The first chord as a menu item's key equivalent.
@@ -716,14 +732,15 @@ impl PluginBind {
 
     /// Whether `ev` is one of its chords here.
     pub fn matches(self, ev: &KeyEvent) -> bool {
-        sequence::fired_is(self.id).unwrap_or_else(|| self.keybind().matches(ev))
+        sequence::fired_is(self.id).unwrap_or_else(|| self.with_keybind(|kb| kb.matches(ev)))
     }
 
     /// `matches`, following the keyboard layout (`Keybind::matches_tx`, including physical-key
     /// fallback on non-Latin layouts, `packages/app/src/shell/commands/keymap.ts`, `opencode#66179`).
     pub fn matches_tx(self, ev: &KeyEvent, tx: &Tx) -> bool {
-        sequence::fired_is(self.id)
-            .unwrap_or_else(|| !types_plain_text_in_field(ev, tx) && self.keybind().matches_tx(ev, tx))
+        sequence::fired_is(self.id).unwrap_or_else(|| {
+            !types_plain_text_in_field(ev, tx) && self.with_keybind(|kb| kb.matches_tx(ev, tx))
+        })
     }
 }
 

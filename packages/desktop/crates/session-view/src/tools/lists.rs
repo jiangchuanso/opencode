@@ -9,7 +9,7 @@ use crate::TimelineHost;
 use crate::disclosure::Disclosure;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
-use crate::style::{HOVER_FADE, INSTANT, UI, arrow, readable};
+use crate::style::{HOVER_FADE, UI, arrow, readable};
 
 /// Web Search lists this many links, then "+N more".
 const LINKS: usize = 10;
@@ -25,6 +25,19 @@ pub(crate) fn column_layout<S: TimelineHost, R: Copy + PartialEq + 'static>(
     let max_w = crate::style::content_w().max(0.0);
     let sides = crate::style::sides();
     let pred = move |r: [f32; 4]| map((r[2] - sides).clamp(0.0, max_w));
+    if let Some(held_w) = crate::timeline::held_width() {
+        if !crate::timeline::keep_layout_rect("timeline-area") {
+            match s.timeline_frame() {
+                Some(frame) => {
+                    let _ = crate::timeline::keep_layout_rect(frame);
+                }
+                None => {
+                    let _ = with_prefixed_key("scroll-", session, crate::timeline::keep_layout_rect);
+                }
+            }
+        }
+        return (max_w, Some(pred([0.0, 0.0, held_w, 0.0])));
+    }
     let hit = rune::memo::layout_with("timeline-area", pred).or_else(|| match s.timeline_frame() {
         Some(frame) => rune::memo::layout_with(frame, pred),
         None => opencode_ui::virtual_key::with_prefixed_key("scroll-", session, |key| {
@@ -96,17 +109,21 @@ fn format_read_group_list(p: &Pal, calls: &[Call]) -> (String, Vec<Span>, f32) {
 #[inline(never)]
 fn read_group_row_face(p: &Pal, first_id: &str, title: El, list: String, args: Vec<Span>, flags: [bool; 2]) -> El {
     let [open, long] = flags;
+    let label = long.then(|| {
+        let read = opencode_i18n::t!("ui.tool.read");
+        if list.trim().is_empty() { read.to_owned() } else { format!("{read} {list}") }
+    });
     let words = text(list).key("subtitle").font(if open { UI.lh(20.0) } else { UI }).color(p.text).spans(args);
     let words = if open { words.wrap() } else { words.truncate_fade() };
     let r = with_prefixed_key("tool-", first_id, |k| row().key(k)).min_h(28.0).gap(8.0).hover_group_focus().hover_motion(HOVER_FADE, HOVER_FADE)
         .child(row().h(if open { 20.0 } else { 28.0 }).center_y().child(title))
         .child(row().shrink().min_w(0.0).center_y().child(readable(p, words).shrink().min_w(0.0)));
     let r = if open { r.items_start().py(4.0) } else { r.center_y() };
-    if long {
+    if let Some(label) = label {
         // The group's arrow turns to the line's start right to left (`message-part.css:1864`).
         let a = el().key("arrow").w(16.0).h(20.0).center().child(arrow(p, open).mirror_in_rtl());
         r.child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) })
-            .role("button").label_static(opencode_i18n::t!("ui.tool.read")).expanded(open)
+            .role("button").label(label).expanded(open)
             .radius(4.0).cursor(rune::Cursor::Pointer).focus_default(p)
     } else {
         r
@@ -193,7 +210,7 @@ pub fn webfetch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 #[inline(never)]
 fn webfetch_link_face(p: &Pal, url: &str) -> El {
     el().key("words").shrink().min_w(0.0).radius(4.0).role("link").label(url.to_owned()).help(url.to_owned())
-        .focus_default(p).hover_group_focus().hover_motion(INSTANT, INSTANT)
+        .focus_default(p).hover_group_focus()
         .child(text(super::plain::one_line(url)).font(UI).color(p.text).truncate_fade())
         .child(el().key("underline").pin(Some(0.0), None, Some(0.0), Some(1.0)).h(1.0).fill(p.text).group_opacity(0.4, 1.0))
 }
@@ -211,7 +228,7 @@ fn search_link_face(p: &Pal, url: &str) -> El {
         .child(text(url.to_owned()).font(UI).color(p.accent).truncate_fade())
         .child(el().key("underline").pin(Some(0.0), None, Some(0.0), Some(1.0)).h(1.0).fill(p.accent).group_opacity(0.0, 1.0));
     row().gap(8.0).center_y().shrink().min_w(0.0).radius(4.0).role("link").label(url.to_owned()).help(url.to_owned())
-        .focus_default(p).hover_group_focus().hover_motion(INSTANT, INSTANT)
+        .focus_default(p).hover_group_focus()
         .child(words)
         .child(icon(&rune_theme_opencode::icons::OUTLINE_SQUARE_ARROW, 16.0).key("out").color(p.accent).group_opacity(0.0, 1.0))
 }

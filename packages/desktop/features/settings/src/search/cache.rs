@@ -60,7 +60,6 @@ pub(super) struct IndexStamp {
     leader_key: Option<String>,
     settings_bits: u8,
     pref_vis_hash: u64,
-    env_secrets: Option<bool>,
     local_server_disabled: bool,
     selected_server_key: ServerKey,
     active_server_key: ServerKey,
@@ -77,7 +76,6 @@ struct StampRef<'a> {
     leader_key: Option<&'a str>,
     settings_bits: u8,
     pref_vis_hash: u64,
-    env_secrets: Option<bool>,
     local_server_disabled: bool,
     selected_server_key: &'a ServerKey,
     active_server_key: &'a ServerKey,
@@ -95,7 +93,6 @@ impl IndexStamp {
             && self.leader_key.as_deref() == other.leader_key
             && self.settings_bits == other.settings_bits
             && self.pref_vis_hash == other.pref_vis_hash
-            && self.env_secrets == other.env_secrets
             && self.local_server_disabled == other.local_server_disabled
             && self.selected_server_key == *other.selected_server_key
             && self.active_server_key == *other.active_server_key
@@ -237,7 +234,6 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
     let pref_vis_hash = vh.finish();
 
     let selected_server_key = &s.settings_pages().server.key;
-    let env_secrets = s.env_secrets_flag(selected_server_key);
     let local_server_disabled = s.local_server_disabled();
     let active_server_key = s.active_server_key();
 
@@ -295,7 +291,6 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
         leader_key,
         settings_bits,
         pref_vis_hash,
-        env_secrets,
         local_server_disabled,
         selected_server_key,
         active_server_key: &active_server_key,
@@ -334,7 +329,6 @@ pub(super) fn cached_index_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> Ca
         leader_key: leader_key.map(str::to_owned),
         settings_bits,
         pref_vis_hash,
-        env_secrets,
         local_server_disabled,
         selected_server_key: selected_server_key.clone(),
         active_server_key,
@@ -352,7 +346,8 @@ pub(super) fn cached_index(s: &dyn SettingsHost) -> CachedIndex {
     cached_index_with(s, &Snapshot::default())
 }
 
-fn score_prepped(query: &str, items: &[PreppedEntry], include: impl Fn(&Entry) -> bool) -> Vec<(usize, u8)> {
+#[inline(never)]
+fn score_prepped(query: &str, items: &[PreppedEntry], include: &dyn Fn(&Entry) -> bool) -> Vec<(usize, u8)> {
     let value = normalize(query);
     if value.is_empty() {
         return Vec::new();
@@ -400,11 +395,22 @@ fn score_prepped(query: &str, items: &[PreppedEntry], include: impl Fn(&Entry) -
     scored
 }
 
+#[inline]
 pub(super) fn rank_cached(
     s: &dyn SettingsHost,
     query: &str,
     max: usize,
     include: impl Fn(&Entry) -> bool,
+) -> Vec<Entry> {
+    rank_cached_dyn(s, query, max, &include)
+}
+
+#[inline(never)]
+fn rank_cached_dyn(
+    s: &dyn SettingsHost,
+    query: &str,
+    max: usize,
+    include: &dyn Fn(&Entry) -> bool,
 ) -> Vec<Entry> {
     if query.trim().is_empty() || max == 0 {
         return Vec::new();
@@ -431,7 +437,7 @@ pub(super) fn shown_cached_with(s: &dyn SettingsHost, snap: &Snapshot<'_>) -> (R
     }) {
         return hit;
     }
-    let scored = score_prepped(query, &cached.entries, |_| true);
+    let scored = score_prepped(query, &cached.entries, &|_: &Entry| true);
     let more = scored.len() > SHOWN;
     let top = &scored[..scored.len().min(SHOWN)];
     let mut order: Vec<&'static str> = Vec::new();

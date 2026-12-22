@@ -296,7 +296,7 @@ fn clear_peeked_worker_msgs(cell_id: u64) {
 /// Shared eligibility predicate for deferring browser-RPC route reconciliation while
 /// `PendingRouteSideEffects::{Armed, ArmedImmediate}` is armed. Rejects starting or running
 /// sessions, browser/preserved tabs, server-reported `BrowserGrant::Held` grants,
-/// `Idle` / `Blocked::{Replaced, RemoteUnproxied}` attachments, and pinned or wire-tab-owning
+/// `Idle` / `Suspended` / `Blocked::{Replaced, RemoteUnproxied}` attachments, and pinned or wire-tab-owning
 /// attachments so held grants and `AttachEvent::Take` takeovers never defer.
 pub(in super::super) fn route_defer_eligible(
     app: &dyn BrowserRpcHost,
@@ -323,6 +323,7 @@ pub(in super::super) fn route_defer_eligible(
         return !matches!(
             att.attach.state,
             AttachState::Idle
+                | AttachState::Suspended { .. }
                 | AttachState::Blocked {
                     reason: BlockReason::Replaced | BlockReason::RemoteUnproxied,
                 }
@@ -422,6 +423,7 @@ fn is_settled_core(app: &dyn BrowserRpcHost, mut now: Option<Instant>, browser_d
             && st.on_screen.is_none()
             && st.created_starts.is_empty()
             && st.wake.get() == RpcWake::Idle
+            && !st.wake_handle.is_armed()
             && st.idle_sweep.get() == IdleSweepState::Idle
             && st.tunnels.is_empty()
             && st.reconcile_stamp.get().is_none()
@@ -456,12 +458,10 @@ fn is_settled_core(app: &dyn BrowserRpcHost, mut now: Option<Instant>, browser_d
         return false;
     }
     let idle_wake = match st.idle_sweep.get() {
-        IdleSweepState::Idle if st.sessions.is_empty() => None,
-        IdleSweepState::Idle => return false,
+        IdleSweepState::Idle => None,
         IdleSweepState::Armed { .. } if st.sessions.is_empty() => return false,
-        IdleSweepState::Armed { next_at, wake_at } => {
-            let t = clock();
-            if t >= next_at || wake_at.is_some_and(|w| t >= w) {
+        IdleSweepState::Armed { wake_at, .. } => {
+            if wake_at.is_some_and(|w| clock() >= w) {
                 return false;
             }
             wake_at
@@ -474,7 +474,7 @@ fn is_settled_core(app: &dyn BrowserRpcHost, mut now: Option<Instant>, browser_d
             return false;
         }
         return match tunnel_wake {
-            None => st.wake.get() == RpcWake::Idle,
+            None => st.wake.get() == RpcWake::Idle && !st.wake_handle.is_armed(),
             Some(at) => st.wake.get().covers(clock(), Some(at)),
         };
     }
@@ -487,7 +487,7 @@ fn is_settled_core(app: &dyn BrowserRpcHost, mut now: Option<Instant>, browser_d
         return false;
     };
     let combined = [earliest_wake, idle_wake, tunnel_wake].into_iter().flatten().min();
-    st.wake.get().covers(t, combined)
+    st.wake.get().covers(t, combined) && (combined.is_some() || !st.wake_handle.is_armed())
 }
 
 /// O(1) quiet-settled probe for `tick_cadence` (`SKIP_BROWSER_RPC_QUIET`): succeeds even when
@@ -565,12 +565,7 @@ pub fn next_due_clock(app: &dyn BrowserRpcHost, now_clock: f64) -> Option<f64> {
         return Some(f64::INFINITY);
     };
     let wake_due = st.wake.get().next_due();
-    let idle_due = match st.idle_sweep.get() {
-        IdleSweepState::Idle => None,
-        IdleSweepState::Armed { next_at, wake_at } => {
-            Some(wake_at.map_or(next_at, |w| next_at.min(w)))
-        }
-    };
+    let idle_due = super::super::idle_prune::next_wake(st);
     let earliest = [wake_due, idle_due, st.tunnels.next_wake()].into_iter().flatten().min();
     match earliest {
         None => Some(f64::INFINITY),

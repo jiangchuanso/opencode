@@ -91,6 +91,53 @@ pub struct PreambleCache {
     browser_wake_wrap: (usize, u64),
 }
 
+impl PreambleCache {
+    /// Returns the cached logical device scale recorded by `sync_preamble`, if primed.
+    #[inline]
+    pub const fn cached_device_scale(self) -> Option<f32> {
+        match self.scale {
+            Some((_, scale)) => Some(scale),
+            None => None,
+        }
+    }
+
+    /// True when the cached wrapped wakers are already installed for `(launch_ver, browser_ver)`,
+    /// letting steady polls skip cloning the atomic wake-sequence `Arc`s.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub const fn wakers_current(self, launch_ver: u64, browser_ver: u64) -> bool {
+        self.inbox_wake_wrap.0 != 0
+            && self.inbox_wake_wrap.1 == launch_ver
+            && self.browser_wake_wrap.0 != 0
+            && self.browser_wake_wrap.1 == browser_ver
+    }
+
+    /// True when the cached inbox waker wrapper is already installed for `launch_ver`.
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub const fn wakers_current(self, launch_ver: u64, _browser_ver: u64) -> bool {
+        self.inbox_wake_wrap.0 != 0 && self.inbox_wake_wrap.1 == launch_ver
+    }
+
+    /// Runs `host.sync_preamble` without re-checking or cloning wrapped wakers.
+    /// Call only when [`Self::wakers_current`] returned `true`.
+    #[inline]
+    pub fn sync_without_wakers(
+        &mut self,
+        host: &mut dyn TickCadenceHost,
+        now: f64,
+        tx: &Tx,
+    ) -> bool {
+        host.sync_preamble(
+            now,
+            tx,
+            &mut self.scale,
+            &mut self.history,
+            &mut self.last_clock_sec,
+        )
+    }
+}
+
 /// Wraps `orig` in a [`Waker`] that bumps `seq` (`Ordering::Release`) before invoking `orig`,
 /// returning `(wrapped, pointer_tag)`.
 pub fn wrap_waker(orig: Waker, seq: &Arc<AtomicU64>) -> (Waker, usize) {
@@ -121,6 +168,7 @@ pub fn run_preamble(
     cache: &mut PreambleCache,
     host: &mut dyn TickCadenceHost,
     now: f64,
+    tx: &Tx,
     parked_wake_seq: &Arc<AtomicU64>,
     host_inbox_mail_seq: &Arc<AtomicU64>,
 ) -> bool {
@@ -137,6 +185,7 @@ pub fn run_preamble(
     let _ = host_inbox_mail_seq;
     host.sync_preamble(
         now,
+        tx,
         &mut cache.scale,
         &mut cache.history,
         &mut cache.last_clock_sec,
@@ -184,6 +233,20 @@ pub enum CadenceCertState {
     Certified(CadenceCleanCert),
 }
 
+impl CadenceCertState {
+    /// Returns `(next_due_clock, key, skip_mask)` when a `PollMode::Quiet` clean-frame
+    /// certificate is active.
+    #[inline]
+    pub fn certified_quiet_due_and_key(&self) -> Option<(f64, CadenceCertKey, u64)> {
+        match *self {
+            Self::Certified(cert) if cert.mode == PollMode::Quiet => {
+                Some((cert.next_due_clock, cert.key, cert.cached_decision.skip_mask))
+            }
+            Self::Uncertified | Self::Certified(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum CadenceCertEvent {
     Certify(CadenceCleanCert),
@@ -217,6 +280,7 @@ fn cert_queues_clean(
 
 /// Attempts an O(1) certified hit on `PollMode::Quiet` / `SameFrame` frames when every key,
 /// atomic wake sequence, interior-mutable queue, and `next_due_clock` deadline remains valid.
+/// Matches `step_poll_begin` by rejecting `input_waiting` only on same-frame follow-up polls.
 #[allow(clippy::too_many_arguments)]
 pub fn try_certified_hit(
     cert_state: &mut CadenceCertState,
@@ -235,13 +299,7 @@ pub fn try_certified_hit(
     let CadenceCertState::Certified(cert) = *cert_state else {
         return None;
     };
-    if !throttle
-        || dragging
-        || immediate_input
-        || input_waiting
-        || !now.is_finite()
-        || now >= cert.next_due_clock
-    {
+    if !throttle || dragging || immediate_input || !now.is_finite() || now >= cert.next_due_clock {
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return None;
     }
@@ -256,7 +314,10 @@ pub fn try_certified_hit(
     }
     let same_frame = now.to_bits() == last_poll_at.to_bits();
     let want_mode = if same_frame { PollMode::SameFrame } else { PollMode::Quiet };
-    if want_mode != cert.mode || (want_mode == PollMode::Quiet && now < last_poll_at) {
+    if (same_frame && input_waiting)
+        || want_mode != cert.mode
+        || (want_mode == PollMode::Quiet && now < last_poll_at)
+    {
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return None;
     }
@@ -298,22 +359,24 @@ pub fn try_certify(
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return;
     }
-    if decision.mode == PollMode::Quiet && !matches!(timeline_quiet, TimelineQuiet::Quiet { .. }) {
+    let skip_mask = decision.skip_mask;
+    if !matches!(timeline_quiet, TimelineQuiet::Quiet { .. }) {
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return;
     }
     let window_end = last_full_at + QUIET_FULL_INTERVAL_SECS;
     let initial_due = window_end - 1e-4;
-    if initial_due <= now + 1e-4 {
+    if !initial_due.is_finite() || initial_due <= now + 1e-4 {
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return;
     }
-    let skip_mask = decision.skip_mask;
     if !cert_queues_clean(host, tx, skip_mask, dormancy) {
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return;
     }
-    let Some(mut next_due) = host.cert_host_next_due(skip_mask, now, window_end, initial_due)
+    let Some(mut next_due) = host
+        .cert_host_next_due(skip_mask, now, window_end, initial_due, tx.input_waiting())
+        .filter(|&due| due.is_finite() && due > now)
     else {
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return;
@@ -321,7 +384,7 @@ pub fn try_certify(
     if (skip_mask & SKIP_BG_SERVERS_QUIESCENT) != 0 {
         next_due = next_due.min(bg_cadence.next_due_clock());
     }
-    if next_due <= now + 1e-4 {
+    if !next_due.is_finite() || next_due <= now + 1e-4 {
         step_cadence_cert(cert_state, CadenceCertEvent::Invalidate);
         return;
     }

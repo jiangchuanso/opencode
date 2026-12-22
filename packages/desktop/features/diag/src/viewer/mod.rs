@@ -47,7 +47,7 @@ use super::host::DiagHost;
 pub const OVERLAY_ID: &str = "dialog.diag_capture_viewer";
 
 /// Keyed timer wake for exact `f64` playback deadlines across 240/120/60/30 Hz and captured cadences.
-const VIEWER_PLAYBACK_WAKE_KEY: WakeKey = WakeKey::new(0x5243_4150_504C_4159);
+const VIEWER_PLAYBACK_WAKE_KEY: WakeKey = WakeKey::new(0x5243_4150_504C_4130);
 
 #[derive(Default)]
 pub struct CaptureViewerSlot {
@@ -191,7 +191,8 @@ enum PollAction {
     ViewerTick,
 }
 
-pub(super) fn viewer_lens<H: DiagHost + 'static>(s: &mut H) -> &mut CaptureViewer {
+#[inline(never)]
+fn viewer_lens_in(s: &mut dyn DiagHost) -> &mut CaptureViewer {
     let slot = s.viewer_mut();
     match &mut slot.state {
         CaptureDrawerState::Open(open) => &mut open.viewer,
@@ -202,6 +203,11 @@ pub(super) fn viewer_lens<H: DiagHost + 'static>(s: &mut H) -> &mut CaptureViewe
         },
         _ => &mut slot.closed_sink,
     }
+}
+
+#[inline]
+pub(super) fn viewer_lens<H: DiagHost + 'static>(s: &mut H) -> &mut CaptureViewer {
+    viewer_lens_in(s)
 }
 
 fn dispatch(s: &mut dyn DiagHost, event: Event, mut tx: Option<&mut Tx>) -> bool {

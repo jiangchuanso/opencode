@@ -22,10 +22,7 @@ const TITLE_GAP: f32 = 2.0;
 /// header's end, 10 down, 28 tall): `session-header-anchor`.
 pub(crate) const ANCHOR: &str = "session-header-anchor";
 
-#[cfg(not(target_arch = "wasm32"))]
 const FIT_KEPT: usize = 16;
-#[cfg(target_arch = "wasm32")]
-const FIT_KEPT: usize = 4;
 
 #[derive(Clone, Copy)]
 struct FitEntry {
@@ -71,8 +68,8 @@ impl FitLru {
     }
 
     fn key_of(server: &str, id: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
         (server, id).hash(&mut h);
         h.finish().max(1)
     }
@@ -164,7 +161,7 @@ fn header_info_hash(s: &App, i: &SessionInfo) -> u64 {
         let mut dh = std::hash::DefaultHasher::new();
         (
             crate::session_cost::sessions_structural_version(s),
-            (rune::Tracked::id(&s.projects), rune::Tracked::version(&s.projects)),
+            crate::session_cost::projects_structural_version(s),
             i.parent.is_some().then(|| (rune::Tracked::id(&s.running), rune::Tracked::version(&s.running))),
             (rune::Tracked::id(&s.queue.starts), rune::Tracked::version(&s.queue.starts)),
             (
@@ -242,10 +239,10 @@ pub(super) fn header_with_context(
     precomputed_ctx: Option<plugins::ContextSnapshot>,
 ) -> El {
     let c = super::chrome::chrome();
-    // Stays `region_with` (not `RetainedRegion`) so embedding it under `session` never propagates
-    // `has_retained` / `reusable = false` onto the enclosing page cache (defeating flattened-node
-    // reuse on composer keystrokes). Hoisted out of `timeline-fade` into `session-header-overlay`
-    // so active-family `session.usage.updated` ticks rebuild only this header's `session-header-context`.
+    // Stays `region_with` inside `session-header-overlay`'s pinned sibling `RetainedRegion`
+    // (`SESSION_OVERLAY_REGIONS`) so it never nests retained regions or propagates `has_retained`
+    // onto `session-content-{target}`, while active-family `session.usage.updated` ticks splice
+    // only this header and rebuild `session-header-ctx-{target}`.
     let ctx_snap = precomputed_ctx.or_else(|| info.map(|i| plugins::context_snapshot(s, &i.id, t)));
     let launch = info.is_some_and(|i| launching(s, i));
     let info_hash = info.map(|i| header_info_hash(s, i));
@@ -365,7 +362,6 @@ fn header_in_with_toggle(
                             .focus_fill(p.hover)
                             .no_focus_ring()
                             .hover_group_focus()
-                            .hover_motion(INSTANT, INSTANT)
                             .on_press(move |s: &mut App, tx: &mut Tx| {
                                 tx.instant();
                                 s.open(&pid, tx);
@@ -427,6 +423,7 @@ fn header_in_with_toggle(
         .ml(6.0)
         .gap(8.0)
         .center_y()
+        .no_window_drag()
         .children(status_el)
         .children(find_el.map(|bar| bar.shrink().min_w(0.0)))
         .children(slots)
@@ -447,7 +444,6 @@ fn header_in_with_toggle(
         .pl(10.0)
         .pr(inset_end)
         .center_y()
-        .window_drag()
         .motion(if session_view::style::settled_software() {
             Spring::NONE
         } else {
@@ -457,8 +453,9 @@ fn header_in_with_toggle(
         .child(crumbs)
         .child(actions)
         .children(scope.is_empty().then(|| el().key(ANCHOR).size(0.0, 28.0).pin(None, Some(10.0), Some(inset_end), None)));
-    // Mounted as a pinned top overlay sibling of `timeline-area` (while `header-sticky-spacer`
-    // holds `.sticky_top(0.0)` inside the scroll view for `below_sticky` fade and 48 pt clearance).
+    let bar = if super::chrome::chrome().sidebar_header() { bar.window_drag_thresholded() } else { bar };
+    // Mounted as a pinned top overlay sibling of `timeline-area` (while non-sticky `header-spacer`
+    // holds 48 pt clearance inside `scroll-{id}`; clamped sticky headers carry their own backdrop).
     bar
 }
 
@@ -713,7 +710,7 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo, launch: bool, beat: usize)
             // The title in its own direction (`session-identity-header.tsx:263`): the `h1` holds a
             // button that renames, a Tab stop with the shared ring (`message-timeline.tsx`,
             // `.session-title-rename > button`).
-            let b = row().key("title-button").role("button").dir(rune::Direction::Auto).label(title_of(info)).h(28.0).px(4.0).center_y().min_w(0.0).shrink().radius(6.0).focus_default(p).hover_motion(INSTANT, INSTANT);
+            let b = row().key("title-button").role("button").dir(rune::Direction::Auto).label(title_of(info)).h(28.0).px(4.0).center_y().min_w(0.0).shrink().radius(6.0).focus_default(p);
             let b = b.hover(p.hover).press(p.pressed).on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.begin_rename(&action);
@@ -740,7 +737,7 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo, launch: bool, beat: usize)
     };
     // While its menu is open the `…` keeps its pressed wash and base ink (`[data-expanded]`,
     // `icon-button.css`), dropping hover; the title takes none.
-    let dots = el().key("header-more").role("button").label_static(t!("common.moreOptions")).expanded(marked).size(28.0, 28.0).radius(6.0).center().focus_default(p).hover_motion(INSTANT, INSTANT)
+    let dots = el().key("header-more").role("button").label_static(t!("common.moreOptions")).expanded(marked).size(28.0, 28.0).radius(6.0).center().focus_default(p)
         .menu_button("header-more", move |s: &mut App, tx: &mut Tx| crate::session_menu::open(s, dots_target.clone(), "header-more", tx))
         .child(crumb(icon(&ic::OUTLINE_DOTS, 16.0).color(if marked { p.icon } else { p.icon_muted }), launch, beat));
     let dots = if marked { dots.fill(p.pressed) } else { dots.hover(p.hover).press(p.pressed) };

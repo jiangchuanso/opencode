@@ -84,7 +84,7 @@ mod imp {
     use super::super::host::TabPreviewHost;
     use super::super::machine::{
         DeferredParentReaction, DesiredNativePopup, PopupCardState, RetryWake, RetryWakeEffect,
-        StagedState, build_placement, measure_card_view_size, step_retry_wake,
+        StagedState, build_placement, step_retry_wake,
     };
     use super::super::popup_host::{ParentRelease, PopupInner};
     use super::super::preview::clear_preview;
@@ -177,7 +177,8 @@ mod imp {
     #[cfg(feature = "perf-monitor")]
     #[inline]
     pub fn estimated_bytes(host: &dyn TabPreviewHost) -> usize {
-        host.try_popup_untracked()
+        let popup = host
+            .try_popup_untracked()
             .and_then(|slot| {
                 slot.bridge
                     .inner
@@ -185,27 +186,36 @@ mod imp {
                     .ok()
                     .map(|i| i.estimated_bytes())
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        popup.saturating_add(host.preview_untracked().measure_cache_bytes())
     }
 
     pub fn trim_idle(host: &dyn TabPreviewHost) {
-        let Some(slot) = host.try_popup_untracked() else {
-            return;
+        let clear_cache = match host.try_popup_untracked() {
+            None => true,
+            Some(slot) => {
+                let Ok(mut guard) = slot.bridge.inner.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *guard;
+                if inner.flush_pending_release() {
+                    inner.host = None;
+                    true
+                } else if inner.state.is_closed()
+                    && matches!(inner.staged, StagedState::Idle)
+                    && !inner.deferred_parent.is_pending()
+                {
+                    if inner.host.as_ref().is_some_and(|h| !h.has_live_popups()) {
+                        inner.host = None;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
         };
-        let Ok(mut guard) = slot.bridge.inner.try_borrow_mut() else {
-            return;
-        };
-        let inner = &mut *guard;
-        if inner.flush_pending_release() {
-            inner.host = None;
-            return;
-        }
-        if inner.state.is_closed()
-            && matches!(inner.staged, StagedState::Idle)
-            && !inner.deferred_parent.is_pending()
-            && inner.host.as_ref().is_some_and(|h| !h.has_live_popups())
-        {
-            inner.host = None;
+        if clear_cache {
+            host.preview_untracked().clear_measure_cache();
         }
     }
 
@@ -321,6 +331,7 @@ mod imp {
     }
 
     pub fn on_close(host: &dyn TabPreviewHost) {
+        host.preview_untracked().clear_measure_cache();
         let Some(slot) = host.try_popup_untracked() else {
             return;
         };
@@ -346,33 +357,42 @@ mod imp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn try_stage_native<H: 'static>(
-        host: &dyn TabPreviewHost,
-        tab: &str,
-        anchor: &str,
+    struct StageReq<'a> {
+        tab: &'a str,
+        anchor: &'a str,
         vertical: bool,
-        content: &CardContent,
-        pal: &Arc<Pal>,
-        cx: &mut Cx<H>,
-    ) -> bool {
+        content: &'a CardContent,
+        pal: &'a Arc<Pal>,
+    }
+
+    struct StageCx<'a> {
+        system_text_scale: &'a dyn Fn() -> f32,
+        env_scale: &'a dyn Fn() -> f32,
+        window_layout: &'a dyn Fn(&str) -> Option<[f32; 4]>,
+        window_size: &'a dyn Fn() -> (f32, f32),
+    }
+
+    #[inline(never)]
+    fn try_stage_native_in(host: &dyn TabPreviewHost, req: StageReq<'_>, cx: &StageCx<'_>) -> bool {
         if !host.wants_native_popup() {
+            host.preview_untracked().clear_measure_cache();
             stage_none(host);
             return false;
         }
         let Some(slot) = host.try_popup_untracked() else {
+            host.preview_untracked().clear_measure_cache();
             return false;
         };
         let zoom = host
-            .effective_zoom_for(cx.system_text_scale())
+            .effective_zoom_for((cx.system_text_scale)())
             .clamp(0.25, 4.0);
-        let window_scale = sanitize_scale_factor(cx.env().scale / zoom);
+        let window_scale = sanitize_scale_factor((cx.env_scale)() / zoom);
         // Read-only eligibility check during render: never construct `PopupHost`, attach native
         // parent handles, or mutate `set_scale_factor` inside `view`.
         let eligible = {
             let inner = slot.bridge.inner.borrow();
             slot.bridge.parent_release.get() == ParentRelease::Live
-                && !inner.state.is_fallback_for(tab, anchor)
+                && !inner.state.is_fallback_for(req.tab, req.anchor)
                 && inner.has_parent_candidate(host)
                 && inner
                     .host
@@ -380,35 +400,36 @@ mod imp {
                     .is_none_or(PopupHost::is_native_supported)
         };
         if !eligible {
+            host.preview_untracked().clear_measure_cache();
             stage_none(host);
             return false;
         }
-        let Some(anchor_view) = cx.window_layout(anchor) else {
+        let Some(anchor_view) = (cx.window_layout)(req.anchor) else {
             stage_none(host);
             return true;
         };
         let dir = host.ui_direction();
-        let card_view_size = measure_card_view_size(content, dir);
-        let win_view_size = cx.window_size();
+        let card_view_size = host.preview_untracked().measure_card(req.content, dir);
+        let win_view_size = (cx.window_size)();
         let Some(placement) = build_placement(
             anchor_view,
             card_view_size,
             win_view_size,
             zoom,
-            vertical,
+            req.vertical,
             dir,
         ) else {
             stage_none(host);
             return true;
         };
         let desired = DesiredNativePopup {
-            tab: tab.to_owned(),
-            anchor: anchor.to_owned(),
+            tab: req.tab.to_owned(),
+            anchor: req.anchor.to_owned(),
             placement,
             window_scale,
             card: PopupCardState {
-                content: content.clone(),
-                pal: Arc::clone(pal),
+                content: req.content.clone(),
+                pal: Arc::clone(req.pal),
                 srgb_blend: rune::theme::blends_srgb(),
                 zoom,
                 dir,
@@ -426,6 +447,36 @@ mod imp {
         inner.staged = StagedState::Dirty(Box::new(desired));
         inner.nudge_wake();
         true
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn try_stage_native<H: 'static>(
+        host: &dyn TabPreviewHost,
+        tab: &str,
+        anchor: &str,
+        vertical: bool,
+        content: &CardContent,
+        pal: &Arc<Pal>,
+        cx: &mut Cx<H>,
+    ) -> bool {
+        let cx: &Cx<H> = cx;
+        try_stage_native_in(
+            host,
+            StageReq {
+                tab,
+                anchor,
+                vertical,
+                content,
+                pal,
+            },
+            &StageCx {
+                system_text_scale: &|| cx.system_text_scale(),
+                env_scale: &|| cx.env().scale,
+                window_layout: &|key| cx.window_layout(key),
+                window_size: &|| cx.window_size(),
+            },
+        )
     }
 
     pub fn on_frame_drawn(host: &dyn TabPreviewHost) {

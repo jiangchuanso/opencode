@@ -46,7 +46,7 @@ pub use opencode_kit::model::{AttachmentInput, Model};
 use opencode_kit::model::ModelRef;
 use opencode_ui::popover::Highlight;
 use rune::{TextEdit, Tracked};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 pub use choices::{Choice, CommitTarget, DRAFT, SelectedEvent, SelectedKind, Selection, Selections};
@@ -174,7 +174,7 @@ pub struct PickerCatalog {
     pub(crate) cache: cache::ParsedCache,
 }
 
-/// Window-scoped composer picker UI state (open overlay, search, highlight, picks, hover, prefs).
+/// Window-scoped composer picker UI state (open overlay, highlight, picks, hover, prefs).
 #[derive(Default)]
 pub struct PickersState {
     /// Open popover menu from the model picker's OpenCode header (Account switcher or Go usage).
@@ -184,7 +184,6 @@ pub struct PickersState {
     /// Optional provider id restricting the open model dialog (`DialogSelectModel provider="..."`,
     /// `opencode#69823`). Cleared on close and normal opens.
     pub provider_filter: Option<String>,
-    pub search: TextEdit,
     pub(crate) active: Highlight,
     /// Picks by session id ("draft" for a new session), until the server runs with them.
     pub selections: Selections,
@@ -204,26 +203,29 @@ pub struct PickersState {
     pub prefs: ModelPrefs,
     /// Saved presets for the model preset menu (`model.presets`).
     pub presets_store: ModelPresetsStore,
-    /// Open state of the model preset menu.
-    pub preset_menu: presets::state::PresetMenuState,
     /// Manage models, while it's open.
     pub manage: Option<manage::Manage>,
-    /// Whether the pointer is currently over the composer box (used to reveal the default effort
-    /// chip without lighting on prompt keyboard focus, `editor.css:87`).
-    pub composer_hovered: bool,
     /// Provider groups folded shut in the narrow/mobile model picker drawer (cleared on close).
-    pub collapsed_providers: HashSet<String>,
+    pub collapsed_providers: FxHashSet<String>,
     /// Memoized model-picker items (`Rc<[Item]>`), cleared on close so zero bytes stay retained.
     pub(crate) items_cache: items_cache::ModelItemsCache,
 }
 
-/// Per-server [`PickerCatalog`] and window-scoped [`PickersState`], split into two [`Tracked`]
-/// cells so per-server checkout swaps trade [`Self::catalog`] with `std::mem::swap` without
-/// bumping window-scoped picker UI state or itself.
+/// Per-server [`PickerCatalog`], live search input, ephemeral preset-menu state, and window-scoped
+/// [`PickersState`], split into separate [`Tracked`] cells so per-server checkout swaps trade
+/// [`Self::catalog`] with `std::mem::swap`, and rapid search edits or preset-menu updates only bump
+/// [`Self::search`] or [`Self::preset_menu`] without invalidating [`PickersState`] readers.
 #[derive(Default)]
 pub struct Pickers {
     /// Server-scoped catalog swapped whole-cell across server checkouts.
     pub catalog: Tracked<PickerCatalog>,
+    /// Live search query for the open model picker or preset menu.
+    pub search: Tracked<TextEdit>,
+    /// Open state of the model preset menu.
+    pub preset_menu: Tracked<presets::state::PresetMenuState>,
+    /// The details card beside the preset menu, in a cell of its own: the pointer crossing rows
+    /// changes it, and the list doesn't read it.
+    pub preset_details: Tracked<presets::details::Card>,
     state: Tracked<PickersState>,
 }
 
@@ -365,6 +367,21 @@ impl Pickers {
         self.menu.kind()
     }
 
+    /// True when the picker overlay and its transient close-reset fields are already cleared,
+    /// checked untracked so no-op `close_picker` calls (e.g. on tab switch) skip `Tracked` bumps
+    /// and `model_prefs::ensure_loaded`.
+    pub(crate) fn is_closed_clean(&self) -> bool {
+        let st = Tracked::untracked(&self.state);
+        let search = Tracked::untracked(&self.search);
+        matches!(st.menu, menu::State::Closed)
+            && st.provider_filter.is_none()
+            && st.collapsed_providers.is_empty()
+            && st.collapsed_providers.capacity() == 0
+            && !st.header_menu.is_open()
+            && !search.focused
+            && !search.is_composing()
+    }
+
     pub fn load(&mut self, fixture: &Value) {
         {
             let cat = &mut *self.catalog;
@@ -458,9 +475,11 @@ impl Pickers {
     /// (`providers/catalog/providers.ts:96-109`).
     pub fn has_paid_provider(&self) -> bool {
         let cat = &*self.catalog;
-        let connected = |id: &str| cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == id);
+        if cat.provider_order.is_empty() {
+            return cat.models.has_any_paid();
+        }
         cat.provider_order.iter().any(|id| id != "opencode")
-            || cat.models.iter().any(|m| connected(m.provider()) && (m.provider() != "opencode" || !m.free()))
+            || cat.models.has_non_free_for_provider("opencode")
     }
 
     /// Desktop's model when neither the session nor its agent names one (`selection.tsx:366-404`):
@@ -484,11 +503,10 @@ impl Pickers {
         }
         let cat = &*self.catalog;
         let connected = |provider: &str| cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == provider);
-        let find = |provider: &str, id: &str| cat.models.iter().find(|m| m.provider() == provider && m.id() == id && connected(provider));
         let configured = cat
             .configured
             .as_ref()
-            .filter(|c| find(&c.provider, &c.id).is_some())
+            .filter(|c| connected(&c.provider) && cat.models.find_first_ref(&c.provider, &c.id).is_some())
             .map(|c| (c.provider.as_str(), c.id.as_str(), c.variant.as_str()));
         configured
             .or_else(|| {
@@ -503,16 +521,7 @@ impl Pickers {
             })
             .or_else(|| match cat.provider_order.is_empty() {
                 true => cat.models.iter().find(|m| !m.is_speed()).or_else(|| cat.models.first()).map(pick),
-                false => cat
-                    .provider_order
-                    .iter()
-                    .find_map(|p| {
-                        cat.models
-                            .iter()
-                            .find(|m| m.provider() == p.as_str() && !m.is_speed())
-                            .or_else(|| cat.models.iter().find(|m| m.provider() == p.as_str()))
-                    })
-                    .map(pick),
+                false => cat.provider_order.iter().find_map(|p| cat.models.first_for_provider(p.as_str())).map(pick),
             })
             .map(|(provider, id, variant)| {
                 let (provider, id) = self.remembered_speed_parts(provider, id);
@@ -563,17 +572,14 @@ impl Pickers {
 
     /// A live server must also support the provider's audio protocol.
     pub fn attachment_input_for_server(&self, m: &ModelRef, version: Option<&str>) -> AttachmentInput {
-        let models = &self.catalog.models;
         let mut image = false;
         let mut pdf = false;
         let mut audio = false;
-        for x in models {
-            if x.id() == m.id && x.provider() == m.provider {
-                image |= x.inputs.supports_image();
-                pdf |= x.inputs.supports_pdf();
-                audio |= x.supports_audio_on(version);
-            }
-        }
+        self.catalog.models.for_each_ref(&m.provider, &m.id, |x| {
+            image |= x.inputs.supports_image();
+            pdf |= x.inputs.supports_pdf();
+            audio |= x.supports_audio_on(version);
+        });
         AttachmentInput { image, pdf, audio }
     }
 
@@ -669,7 +675,7 @@ impl Pickers {
 
     /// Speed a favorite was originally starred at (for legacy speed-variant favorites).
     pub fn favorite_speed(&self, std_key: &str) -> Option<String> {
-        self.prefs.favorites.iter().find(|k| self.standard_key(k) == std_key)
+        self.prefs.favorites.iter().find(|k| self.standard_key_ref(k) == std_key)
             .and_then(|saved| self.speed_of(saved)).map(str::to_owned)
     }
 
@@ -696,13 +702,15 @@ impl Pickers {
         if m.id.is_empty() {
             return opencode_i18n::t!("dialog.model.select.title").to_owned();
         }
-        let std_key = self.standard_key(&m.key());
-        let connected = self.catalog.provider_order.is_empty()
-            || self.catalog.provider_order.iter().any(|p| p == m.provider.as_str());
-        if connected && let Some(x) = self.catalog.models.find_key(&std_key) {
+        let cat = &*self.catalog;
+        let connected = cat.provider_order.is_empty()
+            || cat.provider_order.iter().any(|p| p == m.provider.as_str());
+        if connected
+            && let Some(x) = with_model_key(&m.provider, &m.id, |k| cat.models.find_key(self.standard_key_ref(k)))
+        {
             return x.name.to_string();
         }
-        if self.catalog.models_loaded {
+        if cat.models_loaded {
             return opencode_i18n::t!("dialog.model.unavailable", model = m.id);
         }
         m.display()

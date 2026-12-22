@@ -9,8 +9,8 @@ use opencode_feature_connect::{
     USAGE_LIMIT_OVERLAY_ID, WELCOME_OVERLAY_ID,
 };
 use opencode_feature_mcp::{
-    McpHost, McpJob, McpReply, McpRequest, OVERLAY_ID as MCP_OVERLAY_ID,
-    SIGN_IN_OVERLAY_ID as MCP_SIGN_IN_OVERLAY_ID, Toggle,
+    McpJob, McpReply, McpRequest, OVERLAY_ID as MCP_OVERLAY_ID,
+    SIGN_IN_OVERLAY_ID as MCP_SIGN_IN_OVERLAY_ID, SIGN_OUT_OVERLAY_ID as MCP_SIGN_OUT_OVERLAY_ID, Toggle,
 };
 use opencode_kernel::AppOverlays;
 use opencode_kit::servers::ServerKey;
@@ -19,7 +19,7 @@ use session_view::dialog::DialogSize;
 
 use super::jobs::{spawn_connect_job_on, spawn_mcp_job_on};
 use super::split::ConnectDialogsModule;
-use crate::mcp::MCP;
+use crate::mcp::{MCP, active_mcp_directory, active_mcp_server};
 use crate::{App, Route};
 
 /// Overlays hosted inside the `connect` split chunk.
@@ -31,6 +31,7 @@ pub(crate) enum SplitOverlay {
     Unpaid,
     Mcp,
     McpSignIn,
+    McpSignOut,
 }
 
 impl SplitOverlay {
@@ -42,6 +43,7 @@ impl SplitOverlay {
             Self::Unpaid => UNPAID_OVERLAY_ID,
             Self::Mcp => MCP_OVERLAY_ID,
             Self::McpSignIn => MCP_SIGN_IN_OVERLAY_ID,
+            Self::McpSignOut => MCP_SIGN_OUT_OVERLAY_ID,
         }
     }
 
@@ -52,7 +54,7 @@ impl SplitOverlay {
     pub(super) fn dialog_size(self) -> DialogSize {
         match self {
             Self::Connect | Self::Unpaid | Self::Mcp => DialogSize::Large,
-            Self::Welcome | Self::UsageLimit | Self::McpSignIn => DialogSize::Normal,
+            Self::Welcome | Self::UsageLimit | Self::McpSignIn | Self::McpSignOut => DialogSize::Normal,
         }
     }
 
@@ -64,6 +66,7 @@ impl SplitOverlay {
             Self::Unpaid => ("unpaid-models", "unpaid-models-dialog", "connect-unpaid-split-region", "Models", "models dialog"),
             Self::Mcp => ("mcp", "mcp-dialog", "mcp-split-region", "MCP servers", "MCP dialog"),
             Self::McpSignIn => ("mcp-sign-in", "mcp-sign-in-dialog", "mcp-sign-in-split-region", "Sign in", "MCP sign-in dialog"),
+            Self::McpSignOut => ("mcp-sign-out", "mcp-sign-out-dialog", "mcp-sign-out-split-region", "Sign out", "MCP sign-out dialog"),
         }
     }
 }
@@ -86,7 +89,7 @@ impl ActionContext {
     pub(super) fn capture(s: &mut App, server: ServerKey) -> Self {
         let agent_dir = ConnectHost::agent_directory(s).filter(|d| !d.is_empty());
         let active_dir = ConnectHost::active_directory(s);
-        let mcp_dir = McpHost::active_directory(s);
+        let mcp_dir = active_mcp_directory(s);
         let route = rune::Tracked::untracked(&s.route).clone();
         let settings_open = s.settings_open();
         let server_token = capture_server_token(s, &server);
@@ -122,10 +125,10 @@ impl ActionContext {
                     || (ConnectHost::agent_directory(s).filter(|d| !d.is_empty()) == self.agent_dir
                         && ConnectHost::active_directory(s) == self.active_dir)
             }
-            SplitOverlay::Mcp | SplitOverlay::McpSignIn => {
-                let cur_server = McpHost::active_server(s);
+            SplitOverlay::Mcp | SplitOverlay::McpSignIn | SplitOverlay::McpSignOut => {
+                let cur_server = active_mcp_server(s);
                 crate::servers::runtime::same_peer_key(&self.server, &cur_server)
-                    && McpHost::active_directory(s) == self.mcp_dir
+                    && active_mcp_directory(s) == self.mcp_dir
             }
             SplitOverlay::Welcome | SplitOverlay::UsageLimit | SplitOverlay::Unpaid => {
                 let cur_server = ConnectHost::server_key(s);
@@ -257,7 +260,7 @@ pub(super) fn settle_dropped_mcp_toggle(s: &mut App, server: &ServerKey, toggle:
 /// or an expired connection generation.
 pub(super) fn settle_expired_mcp_job(s: &mut App, server: &ServerKey, job: &McpJob, tx: &mut Tx) {
     match job {
-        McpJob::Server { request: McpRequest::Toggle { toggle, .. }, .. }
+        McpJob::Server { request: McpRequest::Toggle { toggle, .. } | McpRequest::SignOut { toggle }, .. }
         | McpJob::Timer { reply: McpReply::ToggleTimedOut { toggle }, .. }
         | McpJob::Defer { reply: McpReply::ToggleSettled { toggle, .. } | McpReply::ToggleTimedOut { toggle } } => {
             settle_dropped_mcp_toggle(s, server, toggle, tx);
@@ -298,7 +301,7 @@ pub(super) fn settle_failed_nonmodal(s: &mut App, actions: Vec<PendingConnectAct
                 crate::status_toast::fail(s, title, detail);
             }
             PendingConnectAction::McpJob { server, job, .. } => match job {
-                McpJob::Server { request: McpRequest::Toggle { toggle, .. }, .. } => {
+                McpJob::Server { request: McpRequest::Toggle { toggle, .. } | McpRequest::SignOut { toggle }, .. } => {
                     settle_dropped_mcp_toggle(s, &server, &toggle, tx);
                     if toasted_toggles.insert((toggle.dir, toggle.name.clone())) {
                         toast_mcp_failure(s, &toggle.name, stale);
