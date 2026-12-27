@@ -169,9 +169,9 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
         let _ = (session, draft);
     }
-    /// Merges text and attachments into the saved/parked draft of a non-shown `session`.
-    fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
-        let _ = (session, text, files, paths);
+    /// Merges text, attachments, and quotes into the saved/parked draft of a non-shown `session`.
+    fn merge_parked_draft(&mut self, session: &str, entry: opencode_ui::prompt_history::Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<opencode_kit::model::PromptComment>) {
+        let _ = (session, entry, files, paths, quotes);
     }
     /// Encodes current composer mentions into wire fields for confirming an edited queued prompt.
     fn edit_wire(&self) -> EditWire;
@@ -360,10 +360,28 @@ pub fn queue_pending(host: &mut dyn QueueHost, session: &str, id: &str, tx: &mut
 /// The row is leaving this window without a flight. Keep the exit on the
 /// exact tray that replaced it, even if the same view is built twice.
 pub fn dismiss_row(host: &dyn QueueHost, session: &str, tx: Option<&mut Tx>) {
+    #[cfg(target_arch = "wasm32")]
+    crate::ui_split_bridge::dismiss_row(host, session, tx);
+    #[cfg(not(target_arch = "wasm32"))]
+    dismiss_row_impl(host, session, tx);
+}
+
+#[inline(never)]
+pub(crate) fn dismiss_row_impl(host: &dyn QueueHost, session: &str, tx: Option<&mut Tx>) {
     if !host.tray_flights(session) { return; }
     let Some(inbox) = host.inboxes().get(session) else { return };
-    host.queue_reveals().dismiss(session, inbox.revision(), rows(host, session));
+    #[cfg(target_arch = "wasm32")]
+    let current = crate::ui_split_bridge::rows(host, session);
+    #[cfg(not(target_arch = "wasm32"))]
+    let current = rows(host, session);
+    host.queue_reveals().dismiss(session, inbox.revision(), current);
     if let Some(tx) = tx { tx.animated(); }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn retain_session_rows(reveals: &RowReveals, session: &str, rows: &[view::Row], ops: Option<&machine::Queue>) {
+    reveals.retain_session_rows(session, rows, ops);
 }
 
 /// Removes a queued prompt.
@@ -387,10 +405,9 @@ pub fn undo_queued(host: &mut dyn QueueHost, session: &str, id: &str) {
     let Some(item) = host.inboxes().get(session).and_then(|i| i.items.iter().find(|i| i.id == id)).cloned() else { return };
     #[cfg(target_arch = "wasm32")]
     rewrite_bridge::cancel_for_session(host, session, Some(&item.id));
-    let files = model::user_files(&item.id);
-    let files = if files.is_empty() { item.files } else { files.to_vec() };
+    let draft = edit::queued_draft(&item, true);
     let (shell, now) = (host.composer_shell(), host.clock());
-    step_queue(host, session, Event::UndoRequested { id: item.id, text: item.text, files, shell, now });
+    step_queue(host, session, Event::UndoRequested { id: item.id, text: draft.entry.text, pills: draft.entry.pills, files: draft.files, paths: draft.paths, quotes: draft.quotes, shell, now });
 }
 
 /// A row dropped in a new place: the queue is rewritten in `ids`' order (`reorder.requested`).
@@ -485,8 +502,10 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
                     if let (Some(item), false) = (item, matches!(active, Operation::Undo { .. })) {
                         let files = model::user_files(&item.id);
                         let files = if files.is_empty() { item.files } else { files.to_vec() };
+                        let paths = opencode_kit::mention::user_path_attachments(&item.id).to_vec();
+                        let comments = model::user_comments(&item.id).to_vec();
                         let payload = model::inbox_payload(&item.id);
-                        removed_for_undo = Some(Removed { text: item.text, files, delivery: item.delivery, payload, at });
+                        removed_for_undo = Some(Removed { text: item.text, files, paths, comments, delivery: item.delivery, payload, at });
                     }
                 }
             }
@@ -499,6 +518,9 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
                 send_failed::drop_cancelled(sf, session, id);
             }
             model::set_user_files(id, Vec::new());
+            model::set_user_comments(id, Vec::new());
+            opencode_kit::mention::set_user_path_attachments(id, Vec::new());
+            model::forget_inbox_payload(id);
         }
         if host.is_fixture() && let Operation::Steer { id } = &active { host.on_steered(session, id); }
         host.on_peer_touch();
@@ -580,7 +602,7 @@ fn poll_timers_inner(host: &mut dyn QueueHost, tx: &mut Tx, arm_wake: bool) -> b
     changed
 }
 
-fn arm_timers_wake(host: &dyn QueueHost, now: f64, scale: f32, tx: &mut Tx) {
+pub(crate) fn arm_timers_wake(host: &dyn QueueHost, now: f64, scale: f32, tx: &mut Tx) {
     let next = host
         .queue_ops()
         .values()

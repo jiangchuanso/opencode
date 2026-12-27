@@ -676,7 +676,7 @@ impl App {
 
     pub(super) fn flush_launch_saved(&mut self) {
         crate::tabs::strip_motion::flush_pending_closes(self);
-        crate::launch::save_first_screen(self);
+        crate::launch::saved::save(self);
         let (had_side, had_rest) = self.kernel.slots.untracked(&SIDE_PERSIST).cancel_async_writes();
         if had_side { persist::clear_written_window_key(self, "side"); }
         if had_rest { persist::clear_written_window_key(self, "side.rest"); }
@@ -756,6 +756,7 @@ impl Feature<App> for RestoreFeature {
         builder.schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, tx| {
             let changed = s.show_draft();
             crate::view::sync_editor_scroll(s, tx);
+            crate::plugin_host::ui::panel_scroll::sync_media_scroll(s, tx);
             changed
         }).after("narrow.poll");
         builder.schedule(stage::PERSIST_FLUSH, "restore.persist", split::poll_persist);

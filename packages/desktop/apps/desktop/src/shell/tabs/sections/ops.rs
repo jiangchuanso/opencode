@@ -105,10 +105,19 @@ pub fn start_rename(s: &mut App, id: &str, tx: &mut Tx) {
     naming_step(s, naming::Event::Start { section: id, text: &sec.name, before: &sec.name, created: false }, tx);
 }
 
-/// `uids` to the end of section `id`.
+/// `uids` to the end of section `id`. A section none of whose tabs are open isn't listed, so it
+/// comes back at the end of the list to take them.
 pub fn move_to(s: &mut App, uids: &[String], id: &str) {
     let uids = in_list_order(s, uids);
-    rearrange_undoable(s, false, |items| model::land(items, &uids, &Drop::Into { id: id.to_owned(), prepend: false }));
+    let hidden = state(s).doc.get(id).map(|sec| Section { members: Vec::new(), ..sec.clone() });
+    rearrange_undoable(s, false, |items| {
+        if let Some(sec) = hidden
+            && !items.iter().any(|it| it.is_section(id))
+        {
+            items.push(Item::Section(sec));
+        }
+        model::land(items, &uids, &Drop::Into { id: id.to_owned(), prepend: false });
+    });
     clear_selection(s);
 }
 
@@ -312,6 +321,8 @@ fn auto_scroll(s: &App, d: &Drag, tx: &mut Tx) {
     const VELOCITY: f32 = 540.0;
     const TOLERANCE: f32 = 48.0;
     const FRAME: Duration = Duration::from_micros(8_333);
+    // Past the last place the drag can land, enough list to clear the edge fade and a header.
+    const ROOM: f32 = 48.0;
 
     let live = s.kernel.slots.untracked(&LIVE);
     let (at, [x, y, w, h]) = (live.scroll_pos.get(), live.scroll_rect.get());
@@ -326,9 +337,11 @@ fn auto_scroll(s: &App, d: &Drag, tx: &mut Tx) {
     }
     let band = (h * 0.12).clamp(24.0, 44.0);
     let pos = p[1] - y;
-    let rate = if pos <= band && at.offset[1] > 0.0 {
+    let [top, bottom] = state(s).drag.reach();
+    let (above, below) = viewport_bounds(s).map_or((true, true), |[vt, vb]| (vt > top - ROOM, vb < bottom + ROOM));
+    let rate = if pos <= band && at.offset[1] > 0.0 && above {
         -VELOCITY * ((band - pos) / band).clamp(0.0, 1.5)
-    } else if pos >= h - band && at.offset[1] < at.max[1] {
+    } else if pos >= h - band && at.offset[1] < at.max[1] && below {
         VELOCITY * ((pos - (h - band)) / band).clamp(0.0, 1.5)
     } else {
         0.0

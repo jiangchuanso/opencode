@@ -126,6 +126,7 @@ import { ProviderRefresh } from "./provider/refresh.js"
 import { GatewayDiscoveryPlugin } from "./provider/discovery.js"
 import { DynamicProviderPlugin } from "./provider/dynamic.js"
 import { OpencodePlugin } from "./provider/opencode.js"
+import { ClaudeWebSearch } from "./provider/claude-agent/claude/websearch.js"
 import { WebSearchPlugins } from "./websearch/index.js"
 import { SkillPlugin } from "./skill.js"
 import { McpSkillPlugin } from "./mcp-skill.js"
@@ -145,6 +146,7 @@ const nodes = [
   AppProcess.node,
   BrowserTunnelGateway.node,
   BlobStore.node,
+  ClaudeWebSearch.node,
   CodeModeAgents.node,
   CodeModeRepl.node,
   Provider.node,
@@ -161,6 +163,7 @@ const nodes = [
   Flag.node,
   Formatter.node,
   Generate.node,
+  GoalPlugin.locksNode,
   LocationWatcherPolicy.node,
   FileSystem.node,
   FSUtil.node,
@@ -267,6 +270,11 @@ const pre = [
   WebSearchTool.Plugin,
   WriteTool.Plugin,
   WarmingPlugin.Plugin,
+  // After built-in skill plugins and before external plugins, so plugin `skill.transform` callbacks see disk and MCP
+  // skills while `ConfigPolicyPlugin` in `post` still enforces `skill.use` rules last.
+  ConfigSkillPlugin.CompatibilityPlugin,
+  ConfigSkillPlugin.Plugin,
+  McpSkillPlugin.Plugin,
 ] as const satisfies readonly InternalPlugin[]
 
 const post = [
@@ -283,9 +291,6 @@ const post = [
   ConfigSessionSearchPlugin.Plugin,
   ConfigObservers.snapshot,
   ConfigObservers.toolOutput,
-  ConfigSkillPlugin.CompatibilityPlugin,
-  ConfigSkillPlugin.Plugin,
-  McpSkillPlugin.Plugin,
   ConfigIdentityPlugin.Plugin,
   ConfigProviderPlugin.Plugin,
   // After config's plugin, so the providers it discovers for already carry their configured settings and headers.

@@ -58,6 +58,7 @@ module.exports = plugin.defineWindow((ctx) => {
         stopPlayback();
         state.pages = 1;
         state.scroll = 0;
+        Layout.ScrollSet("media-list", 0);
         reset();
     }
 
@@ -127,7 +128,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     const env = {
-        state, Server, Sessions, I18n, changed, reset, restart, page, total, kinds,
+        state, Layout, Server, Sessions, I18n, changed, reset, restart, page, total, kinds,
         App: ctx.GetService("App"),
         Audio: ctx.GetService("Audio"),
         Video: ctx.GetService("Video"),
@@ -195,21 +196,6 @@ module.exports = plugin.defineWindow((ctx) => {
             select(props.sessionId);
             return require("./panel").render(env, props);
         },
-    });
-
-    ctx.AddComposerPill({
-        id: "media",
-        show(props) {
-            // Resource retries 503 while plugins start. A disabled index also returns 503;
-            // avoid those extra reads just to put a count in the composer.
-            if (!props.sessionId || !enabled() || !Diagnostics.Get("media.indexed")) return null;
-            select(props.sessionId);
-            const res = page(props.sessionId, "all", "");
-            const counts = res.json && res.json.counts;
-            const n = counts && res.status !== "error" ? total(counts) : 0;
-            return n ? { label: `${I18n.T("title")} · ${I18n.Number(n)}`, icon: "photo" } : null;
-        },
-        run: (props) => Layout.OpenPanel("main", { sessionId: props.sessionId }),
     });
 
     ctx.AddCommand({
