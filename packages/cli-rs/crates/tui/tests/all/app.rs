@@ -25,8 +25,9 @@ use opentui::testing::TestApp;
 /// Maximum wait for checkpoint readiness text.
 const UNTIL: Duration = Duration::from_secs(2);
 /// How long a checkpoint waits for the client to go idle and the frame to settle on the recorded cells. Only a frame
-/// that never matches waits this long.
-const SETTLE: Duration = Duration::from_secs(10);
+/// that never matches waits this long. Fork: GitHub-hosted runners advance simulated time slower per wall-clock tick
+/// than Blacksmith, so give parity scenarios enough budget to reach their recorded frame.
+const SETTLE: Duration = Duration::from_secs(30);
 
 #[test]
 fn scenarios() {

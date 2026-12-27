@@ -34,6 +34,7 @@ concurrency:
 
 jobs:
   check:
+    if: github.repository == 'anomalyco/opencode'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     defaults:
@@ -67,6 +68,7 @@ jobs:
         run: git diff --exit-code -- ../ai/test/fixtures/recordings
 
   feature-matrix:
+    if: github.repository == 'anomalyco/opencode'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     defaults:

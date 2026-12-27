@@ -299,7 +299,8 @@ export class RunScrollbackStream {
       const renderable = active.renderable
       renderable.content = active.content
       renderable.streaming = !done
-      await active.surface.settle()
+      // Fork: CodeRenderable highlighting can take longer than the default 2s on slower GitHub-hosted runners.
+      await active.surface.settle(10000)
       this.releasePendingThemes()
       const targetRows = done ? active.surface.height : Math.max(active.committedRows, active.surface.height - 1)
       if (targetRows <= active.committedRows) {
@@ -322,7 +323,8 @@ export class RunScrollbackStream {
     const renderable = active.renderable
     renderable.content = active.content
     renderable.streaming = !done
-    await active.surface.settle()
+    // Fork: CodeRenderable highlighting can take longer than the default 2s on slower GitHub-hosted runners.
+    await active.surface.settle(10000)
     this.releasePendingThemes()
     const blockCount = renderable.getChildren().length
     // A committed block goes out once a block follows it, so its line ending is known; the last one waits for the

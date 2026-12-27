@@ -28,7 +28,8 @@ concurrency:
 jobs:
   guardrails:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # Fork: no Blacksmith on this repository, use a GitHub-hosted runner.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
