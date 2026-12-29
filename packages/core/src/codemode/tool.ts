@@ -276,6 +276,7 @@ const executionServices = (
   )
 
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
+export const MAX_TIMEOUT_MS = 10 * 60 * 1_000
 
 /** Formats an `execute` foreground wait in milliseconds for tool copy and background receipts. */
 export const formatTimeout = (ms: number) =>
@@ -303,7 +304,9 @@ const description = (full: boolean, repl: boolean, fetch: boolean) =>
         : "HTTP `fetch` is denied by permission policy. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
     'Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don\'t infer or normalize names; keep bracket notation like `tools.<namespace>["tool-name"](input)`.',
     "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
-    "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
+    full
+      ? "Await every call whose completion matters; pending calls are interrupted when the script ends. Minimize turns: batch all independent calls you already need in one `Promise.allSettled` (all tool calls run concurrently), and chain ready edits with their check in the same script. Do not spend a separate call on each command or edit."
+      : "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
     ...(full
       ? [
           `If a script is still running after its timeout (${formatTimeout(DEFAULT_TIMEOUT_MS)} by default), it moves to the background and keeps going; \`background: true\` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.`,
@@ -322,7 +325,7 @@ const description = (full: boolean, repl: boolean, fetch: boolean) =>
 export const FullInput = Schema.Struct({
   ...CodeMode.Input.fields,
   timeout: Schema.optionalKey(PositiveInt).annotate({
-    description: `Optional time in milliseconds to wait for the script before moving it to the background (default ${DEFAULT_TIMEOUT_MS}). The script keeps running in the background after that; it is never stopped. With \`background: true\` the call returns immediately instead.`,
+    description: `Optional time in milliseconds to wait for the script before moving it to the background. Defaults to ${DEFAULT_TIMEOUT_MS} and is capped at ${MAX_TIMEOUT_MS} (10 minutes). The script keeps running in the background after that; it is never stopped. With \`background: true\` the call returns immediately instead.`,
   }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description:
