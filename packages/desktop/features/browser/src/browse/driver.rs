@@ -10,7 +10,7 @@ use rune::time::Instant;
 use serde_json::{Value, json};
 
 use super::hold;
-use super::nav::{BeyondViewportShot, ClassifiedNav, EnabledDomains, ReopenNav, classify_agent_nav};
+use super::nav::{BeyondViewportShot, ClassifiedNav, EnabledDomains, ReopenNav, classify_agent_nav, try_navigate_preview_in_place};
 use super::relay::{WindowMail, global_hub};
 use super::{BrowseHost, BrowseWindowState};
 use crate::host::AgentTabTarget;
@@ -471,13 +471,13 @@ fn handle_cdp_send(
                     hub.reply_err(rpc_id, "overloaded", "Too many concurrent CDP requests on this window.");
                     return false;
                 }
-                app.reopen_resolved_preview_tab_for(
-                    tab_id,
-                    Some(&owned.server_key),
-                    Some(&owned.session_id),
-                    &display_url,
-                    spec,
-                );
+                if let Some(request_id) = try_navigate_preview_in_place(app, tab_id, hibernated, &spec) {
+                    app.browse_mut().pending_cdp.push(PendingCdp {
+                        rpc_id, tab_id, kind: PendingCdpKind::InFlight { request_id }, deadline: now + CDP_TIMEOUT,
+                    });
+                    return false;
+                }
+                app.reopen_resolved_preview_tab_for(tab_id, Some(&owned.server_key), Some(&owned.session_id), &display_url, spec);
                 enqueue_reopen_nav(app, rpc_id, tab_id, owned.target_id, owned.domains, true, now);
                 return true;
             }
@@ -685,10 +685,10 @@ pub(super) fn step_pending_cdp(app: &mut dyn BrowseHost, now: Instant) {
     app.browse_mut().pending_cdp.extend(keep);
 }
 
-/// Drains `BrowserHost::cdp_events` when the legacy `browser_rpc` driver has no active sessions
-/// (when `browser_rpc` IS active, `rpc/router.rs` fans each popped event to `on_cdp_event`).
-pub(super) fn drain_cdp_events_if_unowned(app: &mut dyn BrowseHost) -> bool {
-    if app.has_legacy_rpc_sessions() || !app.browser_untracked().host.has_cdp_events() {
+/// Drains a bounded batch of `BrowserHost::cdp_events` and forwards events for owned tabs to the
+/// `/in-app` relay. Returns `true` if more events remain queued for the next tick.
+pub(super) fn drain_cdp_events(app: &mut dyn BrowseHost) -> bool {
+    if !app.browser_untracked().host.has_cdp_events() {
         return false;
     }
     let wid = app.browse_untracked().window_id;
