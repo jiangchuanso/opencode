@@ -27,8 +27,9 @@ use serde_json::{Value, json};
 
 /// The ceiling for [`TestApp::wait_until`]. A wait returns as soon as its condition holds, so this only bounds
 /// a failing test; it is long because a loaded machine (other builds and test runs on it) can take seconds to
-/// deliver a fixture response or a file write.
-pub const WAIT: Duration = Duration::from_secs(30);
+/// deliver a fixture response or a file write. Fork: GitHub-hosted runners are slower than Blacksmith, so give
+/// timing-sensitive waits (e.g. go_upsell polling) more wall-clock headroom.
+pub const WAIT: Duration = Duration::from_secs(60);
 
 /// The directory the tests open, unless a test names another.
 pub const DIRECTORY: &str = "/project";
