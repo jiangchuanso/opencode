@@ -26,6 +26,8 @@ concurrency:
 jobs:
   check:
     name: Check (${{ matrix.name }})
+    # Fork: no Blacksmith on this repository; this upstream-only Blood worker check stays skipped here.
+    if: github.repository == 'anomalyco/opencode'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
