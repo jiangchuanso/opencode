@@ -10,6 +10,7 @@
  * `artifacts` mirrors the "already installed" check a server performs before it
  * reaches for the network, so a green build guarantees an offline hit.
  */
+import { existsSync } from "node:fs"
 import path from "node:path"
 import fs from "node:fs/promises"
 
@@ -70,6 +71,18 @@ async function copy(source: string, destination: string) {
   await fs.mkdir(path.dirname(destination), { recursive: true })
   await fs.copyFile(source, destination)
   if (process.platform !== "win32") await fs.chmod(destination, 0o755).catch(() => {})
+}
+
+async function findFile(root: string, name: string): Promise<string | undefined> {
+  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    const full = path.join(root, entry.name)
+    if (entry.isFile() && entry.name === name) return full
+    if (entry.isDirectory()) {
+      const found = await findFile(full, name)
+      if (found) return found
+    }
+  }
 }
 
 const exe = (ctx: Context) => (ctx.target.platform === "win32" ? ".exe" : "")
@@ -177,11 +190,19 @@ const ripgrep: Component = {
     const archive = path.join(ctx.temp, name)
     await ctx.download(`https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/${name}`, archive)
     const unpacked = path.join(ctx.temp, `ripgrep-${RIPGREP_VERSION}`)
+    const binary = `rg${exe(ctx)}`
+    const expected = path.join(unpacked, `ripgrep-${RIPGREP_VERSION}-${platform}`, binary)
     await ctx.extract(archive, unpacked)
-    await copy(
-      path.join(unpacked, `ripgrep-${RIPGREP_VERSION}-${platform}`, `rg${exe(ctx)}`),
-      bin(ctx, `rg${exe(ctx)}`),
-    )
+    // Windows runners can report a successful Expand-Archive without the binary
+    // landing at the versioned path (layout or transient extraction failure).
+    let source = existsSync(expected) ? expected : await findFile(unpacked, binary)
+    if (!source) {
+      ctx.log(`ripgrep: ${binary} not found after extraction, retrying once`)
+      await ctx.extract(archive, unpacked)
+      source = existsSync(expected) ? expected : await findFile(unpacked, binary)
+    }
+    if (!source) throw new Error(`ripgrep archive did not contain ${binary} (${archive})`)
+    await copy(source, bin(ctx, binary))
   },
   artifacts: (ctx) => [path.join("bin", `rg${exe(ctx)}`)],
 }

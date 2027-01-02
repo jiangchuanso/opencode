@@ -273,7 +273,7 @@ impl<T> Polled<T> {
         interest: polling::Event,
     ) -> std::io::Result<()>
     where
-        S: polling::AsSource + ?Sized,
+        S: polling::AsSource,
     {
         match &self.poller {
             Some(poller) => poller.modify(source_of(&self.inner), interest),
@@ -283,7 +283,7 @@ impl<T> Polled<T> {
 
     pub(crate) fn remove<S>(mut self, source_of: impl FnOnce(&T) -> &S) -> T
     where
-        S: polling::AsSource + ?Sized,
+        S: polling::AsSource,
     {
         if let Some(poller) = self.poller.take() {
             poller.delete(source_of(&self.inner)).ok();

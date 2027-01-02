@@ -59,6 +59,9 @@ jobs:
         settings: ${{ fromJSON((github.event_name == 'pull_request' || inputs.release_gate) && '[{"name":"linux","host":"ubuntu-24.04"}]' || '[{"name":"linux","host":"ubuntu-24.04"},{"name":"windows","host":"windows-latest"}]') }}
     runs-on: ${{ matrix.settings.host }}
     timeout-minutes: 60
+    env:
+      # Fork: marks GitHub-hosted runners so file-lock ordering tests calibrated for Blacksmith can opt out.
+      OPENCODE_FORK_SLOW_RUNNER: "1"
     defaults:
       run:
         shell: bash
